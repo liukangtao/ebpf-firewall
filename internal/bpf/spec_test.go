@@ -1,0 +1,126 @@
+package bpf
+
+import (
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/cilium/ebpf"
+)
+
+func TestEmbeddedSpecAndStructLayouts(t *testing.T) {
+	spec, err := loadFirewall()
+	if err != nil {
+		t.Fatalf("loadFirewall failed: %v", err)
+	}
+
+	var specs firewallSpecs
+	if err := spec.Assign(&specs); err != nil {
+		t.Fatalf("spec.Assign failed: %v", err)
+	}
+
+	if specs.TcFwIngress == nil || specs.TcFwEgress == nil {
+		t.Fatal("missing ingress or egress program spec")
+	}
+
+	wantMaps := []struct {
+		name    string
+		m       *ebpf.MapSpec
+		typ     ebpf.MapType
+		keySize uint32
+		valSize uint32
+		maxEnt  uint32
+	}{
+		{"nic_state_map", specs.NicStateMap, ebpf.Hash, 4, 8, DefaultNicMapSize},
+		{"conntrack_map", specs.ConntrackMap, ebpf.LRUHash, 20, 16, DefaultCTMapSize},
+		{"addr_id_map", specs.AddrIdMap, ebpf.Hash, 8, 4, DefaultAddrMapSize},
+		{"rule_lpm_map", specs.RuleLpmMap, ebpf.LPMTrie, 16, 8, DefaultRuleMapSize},
+		{"block_log_events", specs.BlockLogEvents, ebpf.PerfEventArray, 4, 4, 0},
+	}
+	for _, wm := range wantMaps {
+		if wm.m == nil {
+			t.Fatalf("missing map spec %s", wm.name)
+		}
+		if wm.m.Type != wm.typ {
+			t.Fatalf("map %s type = %v, want %v", wm.name, wm.m.Type, wm.typ)
+		}
+		if wm.m.KeySize != wm.keySize || wm.m.ValueSize != wm.valSize {
+			t.Fatalf("map %s key/val size = (%d,%d), want (%d,%d)",
+				wm.name, wm.m.KeySize, wm.m.ValueSize, wm.keySize, wm.valSize)
+		}
+		if wm.maxEnt > 0 && wm.m.MaxEntries != wm.maxEnt {
+			t.Fatalf("map %s MaxEntries = %d, want %d", wm.name, wm.m.MaxEntries, wm.maxEnt)
+		}
+	}
+
+	if unsafe.Sizeof(NicStateVal{}) != 8 {
+		t.Fatalf("NicStateVal size = %d, want 8", unsafe.Sizeof(NicStateVal{}))
+	}
+	if unsafe.Sizeof(ConntrackKey{}) != 20 {
+		t.Fatalf("ConntrackKey size = %d, want 20", unsafe.Sizeof(ConntrackKey{}))
+	}
+	if unsafe.Sizeof(ConntrackVal{}) != 16 {
+		t.Fatalf("ConntrackVal size = %d, want 16", unsafe.Sizeof(ConntrackVal{}))
+	}
+	if unsafe.Sizeof(AddrIdKey{}) != 8 {
+		t.Fatalf("AddrIdKey size = %d, want 8", unsafe.Sizeof(AddrIdKey{}))
+	}
+	if unsafe.Sizeof(RuleLpmKey{}) != 16 {
+		t.Fatalf("RuleLpmKey size = %d, want 16", unsafe.Sizeof(RuleLpmKey{}))
+	}
+	if unsafe.Sizeof(RuleLpmVal{}) != 8 {
+		t.Fatalf("RuleLpmVal size = %d, want 8", unsafe.Sizeof(RuleLpmVal{}))
+	}
+	if unsafe.Sizeof(BlockLogEvent{}) != 32 {
+		t.Fatalf("BlockLogEvent size = %d, want 32", unsafe.Sizeof(BlockLogEvent{}))
+	}
+
+	// 验证 BlockLogEvent 字段精确偏移与 C struct block_log_event 一致。
+	var ev BlockLogEvent
+	if unsafe.Offsetof(ev.TimestampNs) != 0 ||
+		unsafe.Offsetof(ev.Ifindex) != 8 ||
+		unsafe.Offsetof(ev.SrcIP) != 12 ||
+		unsafe.Offsetof(ev.DstIP) != 16 ||
+		unsafe.Offsetof(ev.SrcPort) != 20 ||
+		unsafe.Offsetof(ev.DstPort) != 22 ||
+		unsafe.Offsetof(ev.Proto) != 24 ||
+		unsafe.Offsetof(ev.Direction) != 25 ||
+		unsafe.Offsetof(ev.Mode) != 26 ||
+		unsafe.Offsetof(ev.Reason) != 27 ||
+		unsafe.Offsetof(ev.Pad) != 28 {
+		t.Fatal("BlockLogEvent field offsets mismatch C struct block_log_event")
+	}
+
+	// 验证 Options 覆写逻辑正确修改 CollectionSpec 参数。
+	if err := applyOptions(spec, Options{
+		NicMapSize:     64,
+		CTMapSize:      1024,
+		AddrMapSize:    2048,
+		RuleMapSize:    4096,
+		TCPTimeout:     120 * time.Second,
+		DropExcessVlan: true,
+	}); err != nil {
+		t.Fatalf("applyOptions failed: %v", err)
+	}
+	if err := spec.Assign(&specs); err != nil {
+		t.Fatalf("spec.Assign after applyOptions failed: %v", err)
+	}
+	if specs.NicStateMap.MaxEntries != 64 || specs.ConntrackMap.MaxEntries != 1024 ||
+		specs.AddrIdMap.MaxEntries != 2048 || specs.RuleLpmMap.MaxEntries != 4096 {
+		t.Fatal("map max_entries overrides did not take effect")
+	}
+	var tcpNs uint64
+	if err := specs.CfgTcpTimeoutNs.Get(&tcpNs); err != nil {
+		t.Fatalf("read overridden rodata failed: %v", err)
+	}
+	if tcpNs != uint64((120 * time.Second).Nanoseconds()) {
+		t.Fatalf("CfgTcpTimeoutNs = %d, want %d", tcpNs, (120 * time.Second).Nanoseconds())
+	}
+	var dropExcess uint32
+	if err := specs.CfgDropExcessVlan.Get(&dropExcess); err != nil {
+		t.Fatalf("read CfgDropExcessVlan failed: %v", err)
+	}
+	if dropExcess != 1 {
+		t.Fatalf("CfgDropExcessVlan = %d, want 1", dropExcess)
+	}
+}

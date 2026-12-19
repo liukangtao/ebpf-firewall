@@ -1,0 +1,243 @@
+syntax = "proto3";
+
+package firewall.v1;
+
+option go_package = "ebpf-firewall/internal/pb/firewall/v1;firewallv1";
+
+// FirewallService 提供守护进程对外的本地 UDS gRPC 控制面、查询与调试接口。
+service FirewallService {
+  // GetStatus 查询守护进程健康态、BPF Map 使用量及已挂载网卡摘要。
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+
+  // AttachNic 按 ifindex 挂载指定网卡并初始化运行模式（默认建设模式）。
+  rpc AttachNic(AttachNicRequest) returns (AttachNicResponse);
+
+  // DetachNic 按 ifindex 精准卸载本程序挂载并清理该网卡全部规则。
+  rpc DetachNic(DetachNicRequest) returns (DetachNicResponse);
+
+  // SetNicMode 切换指定网卡的五种运行模式。
+  rpc SetNicMode(SetNicModeRequest) returns (SetNicModeResponse);
+
+  // BatchApplyRules 增量批量新增/覆盖与删除规则（同网卡内相同 Rule ID 覆盖）。
+  rpc BatchApplyRules(stream BatchApplyRulesRequest) returns (BatchApplyRulesResponse);
+
+  // SyncRules 按网卡全量事务对账同步规则集。
+  rpc SyncRules(stream SyncRulesRequest) returns (SyncRulesResponse);
+
+  // ListRules 分块流式返回守护进程持有的原始下发规则。
+  rpc ListRules(ListRulesRequest) returns (stream ListRulesResponse);
+
+  // SubscribeBlockLogs 实时流式推送测试模式阻断日志事件（不含外部 Rule ID）。
+  rpc SubscribeBlockLogs(SubscribeBlockLogsRequest) returns (stream BlockLogEvent);
+
+  // DebugListKernelRules 调试接口：直读内核 eBPF Map 状态与拆编后的实际规则条目。
+  rpc DebugListKernelRules(DebugListKernelRulesRequest) returns (stream DebugListKernelRulesResponse);
+
+  // DebugListConntrack 调试接口：直读内核 conntrack_map 归一化连接条目（支持按网卡、协议及上限提前停扫）。
+  rpc DebugListConntrack(DebugListConntrackRequest) returns (stream DebugListConntrackResponse);
+}
+
+enum NicMode {
+  NIC_MODE_UNSPECIFIED = 0;
+  NIC_MODE_SETUP = 1;
+  NIC_MODE_BLACKLIST_TEST = 2;
+  NIC_MODE_WHITELIST_TEST = 3;
+  NIC_MODE_BLACKLIST = 4;
+  NIC_MODE_WHITELIST = 5;
+}
+
+enum ListType {
+  LIST_TYPE_UNSPECIFIED = 0;
+  LIST_TYPE_BLACKLIST = 1;
+  LIST_TYPE_WHITELIST = 2;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_INGRESS = 1;
+  DIRECTION_EGRESS = 2;
+}
+
+enum BlockReason {
+  BLOCK_REASON_UNSPECIFIED = 0;
+  BLOCK_REASON_BLACKLIST = 1;
+  BLOCK_REASON_WHITELIST_DROP = 2;
+  BLOCK_REASON_FRAGMENT = 3;
+  BLOCK_REASON_MALFORMED = 4;
+}
+
+// Rule 表示守护进程持有的原始控制面防火墙规则。
+message Rule {
+  uint64 rule_id = 1;
+  uint32 ifindex = 2;
+  ListType list_type = 3;
+  Direction direction = 4;
+  // peer_ip 为 32 位大端无符号整数（如 10.0.0.1 对应 0x0A000001）。
+  fixed32 peer_ip = 5;
+  uint32 prefixlen = 6;
+  // protocol 为标准 IANA IPv4 协议号（1~255，如 6=TCP、17=UDP、1=ICMP、132=SCTP、47=GRE）。
+  // 协议名称展示由 CLI 或外部调用方负责翻译；无端口协议忽略目的端口字段。
+  uint32 protocol = 7;
+  uint32 dst_port_start = 8;
+  uint32 dst_port_end = 9;
+}
+
+message NicInfo {
+  uint32 ifindex = 1;
+  NicMode mode = 2;
+  uint64 blacklist_count = 3;
+  uint64 whitelist_count = 4;
+  // swap_direction 为 true 时表示该网卡已互换 ingress/egress 挂载入口（对端视角）。
+  bool swap_direction = 5;
+}
+
+message MapUsage {
+  string name = 1;
+  uint64 used = 2;
+  uint64 capacity = 3;
+}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  bool ready = 1;
+  string version = 2;
+  int64 started_at_unix_ns = 3;
+  repeated NicInfo nics = 4;
+  repeated MapUsage map_usages = 5;
+}
+
+message AttachNicRequest {
+  uint32 ifindex = 1;
+  NicMode mode = 2;
+  // swap_direction 显式互换 ingress/egress 入口 FD，适用于宿主机挂载容器 veth 等对端视角场景。
+  bool swap_direction = 3;
+}
+
+message AttachNicResponse {
+  NicInfo nic = 1;
+}
+
+message DetachNicRequest {
+  uint32 ifindex = 1;
+}
+
+message DetachNicResponse {}
+
+message SetNicModeRequest {
+  uint32 ifindex = 1;
+  NicMode mode = 2;
+}
+
+message SetNicModeResponse {
+  NicInfo nic = 1;
+}
+
+message BatchApplyRulesRequest {
+  uint32 ifindex = 1;
+  repeated Rule upsert_rules = 2;
+  repeated uint64 delete_rule_ids = 3;
+  bool commit = 4;
+}
+
+message BatchApplyRulesResponse {
+  uint64 upserted_count = 1;
+  uint64 deleted_count = 2;
+  NicInfo nic = 3;
+}
+
+message SyncRulesRequest {
+  uint32 ifindex = 1;
+  repeated Rule rules = 2;
+  bool commit = 3;
+}
+
+message SyncRulesResponse {
+  uint64 added_count = 1;
+  uint64 updated_count = 2;
+  uint64 deleted_count = 3;
+  NicInfo nic = 4;
+}
+
+message ListRulesRequest {
+  uint32 ifindex = 1;
+  ListType list_type = 2;
+  Direction direction = 3;
+}
+
+message ListRulesResponse {
+  repeated Rule rules = 1;
+}
+
+message SubscribeBlockLogsRequest {
+  uint32 ifindex = 1;
+}
+
+message BlockLogEvent {
+  uint64 timestamp_ns = 1;
+  uint32 ifindex = 2;
+  Direction direction = 3;
+  NicMode mode = 4;
+  BlockReason reason = 5;
+  // protocol 为标准 IANA IPv4 协议号（0 表示 IP 头未解析出的早期畸形包）。
+  uint32 protocol = 6;
+  fixed32 src_ip = 7;
+  fixed32 dst_ip = 8;
+  uint32 src_port = 9;
+  uint32 dst_port = 10;
+}
+
+message DebugListKernelRulesRequest {
+  uint32 ifindex = 1;
+}
+
+message KernelNicState {
+  uint32 ifindex = 1;
+  NicMode mode = 2;
+  uint32 mask_bitmap = 3;
+}
+
+message KernelRuleEntry {
+  uint32 ifindex = 1;
+  ListType list_type = 2;
+  Direction direction = 3;
+  // protocol 为标准 IANA IPv4 协议号（1~255）。
+  uint32 protocol = 4;
+  uint32 addr_id = 5;
+  fixed32 peer_ip = 6;
+  uint32 ip_masklen = 7;
+  uint32 dst_port = 8;
+  uint32 port_masklen = 9;
+  uint64 hit_count = 10;
+}
+
+message DebugListKernelRulesResponse {
+  repeated KernelNicState nic_states = 1;
+  repeated KernelRuleEntry entries = 2;
+}
+
+message DebugListConntrackRequest {
+  // ifindex 为 0 表示查看全部网卡，非 0 表示仅查看指定已挂载网卡。
+  uint32 ifindex = 1;
+  // protocol 为 0 表示不过滤，1~255 表示按标准 IANA IPv4 协议号过滤。
+  uint32 protocol = 2;
+  // limit 为 0 表示不限制；非 0 时服务端最多收集 limit+1 条以提前停扫并探测截断。
+  uint32 limit = 3;
+}
+
+message ConntrackEntry {
+  uint32 ifindex = 1;
+  fixed32 ip_a = 2;
+  fixed32 ip_b = 3;
+  uint32 port_a = 4;
+  uint32 port_b = 5;
+  uint32 protocol = 6;
+  uint64 last_seen_ns = 7;
+  uint32 flags = 8;
+  int64 idle_ms = 9;
+  int64 ttl_ms = 10;
+}
+
+message DebugListConntrackResponse {
+  repeated ConntrackEntry entries = 1;
+}

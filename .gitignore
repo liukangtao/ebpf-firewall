@@ -1,0 +1,9 @@
+/bin/
+/demo/firewall-proto/firewall-proto
+/demo/tc-ifindex/tc-ifindex
+*.test
+*.out
+*.log
+*.sock
+*.lock
+*.swp
