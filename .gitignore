@@ -1,6 +1,6 @@
 /bin/
-/demo/firewall-proto/firewall-proto
-/demo/tc-ifindex/tc-ifindex
+/prototypes/firewall-proto/firewall-proto
+/prototypes/tc-ifindex/tc-ifindex
 *.test
 *.out
 *.log

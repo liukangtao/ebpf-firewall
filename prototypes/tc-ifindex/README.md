@@ -5,7 +5,7 @@
 ## 构建与运行
 
 ```bash
-cd demo/tc-ifindex
+cd prototypes/tc-ifindex
 go generate ./...
 go build -o tc-ifindex .
 sudo ./tc-ifindex

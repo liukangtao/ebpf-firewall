@@ -1,4 +1,4 @@
-module ebpf-firewall/demo/firewall-proto
+module ebpf-firewall/prototypes/firewall-proto
 
 go 1.25.0
 

@@ -30,7 +30,7 @@ ebpf-firewall/
 │   └── include/        # eBPF 内核态源码与最小自包含精简 UAPI 头文件
 ├── test/               # 隔离 netns E2E 与大容量压测套件（Go 单元测试随包放置）
 ├── docs/               # 核心设计与规范文档
-├── demo/               # 前期原型验证示例
+├── prototypes/         # 前期独立原型验证（不随主项目同步更新）
 ├── go.mod / go.sum     # 根模块依赖定义
 ├── Makefile            # 构建、代码生成与测试编排入口（产物输出至 bin/）
 ├── AGENTS.md           # 项目级 AI Agent 开发约束

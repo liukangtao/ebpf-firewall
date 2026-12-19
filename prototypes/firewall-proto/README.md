@@ -8,7 +8,7 @@
 ## 构建与运行
 
 ```bash
-cd demo/firewall-proto
+cd prototypes/firewall-proto
 go generate ./...
 go build -o firewall-proto .
 sudo ./firewall-proto

@@ -1,4 +1,4 @@
-module ebpf-firewall/demo/tc-ifindex
+module ebpf-firewall/prototypes/tc-ifindex
 
 go 1.25.0
 

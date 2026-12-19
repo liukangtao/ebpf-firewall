@@ -30,7 +30,7 @@ ebpf-firewall/
 │   └── include/        # eBPF kernel sources and minimal self-contained UAPI headers
 ├── test/               # Isolated netns E2E and scale tests (unit tests live beside packages)
 ├── docs/               # Design and specification documents
-├── demo/               # Early prototype validation demos
+├── prototypes/         # Early standalone prototypes (not synced with main)
 ├── go.mod / go.sum     # Root Go module dependencies
 ├── Makefile            # Build, codegen, and test entrypoint (outputs to bin/)
 ├── AGENTS.md           # Repository-level AI Agent development guidelines
