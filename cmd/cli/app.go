@@ -224,7 +224,9 @@ func (a *app) newNicAttachCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "attach",
 		Short: "挂载指定网卡（默认建设模式 setup）",
-		Args:  cobra.NoArgs,
+		Long: "挂载指定网卡并初始化运行模式（双栈共用同一模式）。\n" +
+			"注意：IPv6 与 IPv4 严格对称管控；白名单模式（whitelist）下 icmpv6（协议号 58）不会自动放行，可通过 --icmp-type 精确放行 NDP（133~136）及 PTB（2）避免断网（NDP 133~137 会校验 Hop Limit == 255）。",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ifindex, err := a.resolveRequiredNic(nicName)
 			if err != nil {
@@ -290,7 +292,9 @@ func (a *app) newNicModeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mode",
 		Short: "切换指定网卡运行模式",
-		Args:  cobra.NoArgs,
+		Long: "在 5 种运行模式间切换（IPv4/IPv6 双栈共用）。\n" +
+			"注意：切入白名单模式（whitelist）时，icmpv6（协议号 58）不会自动放行，可通过 --icmp-type 精确放行 NDP（133~136）及 PTB（2）以避免断网（NDP 133~137 会校验 Hop Limit == 255）。",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ifindex, err := a.resolveRequiredNic(nicName)
 			if err != nil {
@@ -337,11 +341,16 @@ func (a *app) newRuleCmd() *cobra.Command {
 func (a *app) newRuleSetCmd() *cobra.Command {
 	var nicName, listStr, dirStr, cidrStr, protoStr, dportStr string
 	var ruleID uint64
+	icmpType := -1
+	icmpCode := -1
 
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "新增或按同网卡 Rule ID 覆盖单条规则",
-		Args:  cobra.NoArgs,
+		Long: "新增或覆盖指定网卡上的单条规则（Rule ID 在同网卡内全局唯一，不区分 IPv4/IPv6）。\n" +
+			"注意：白名单模式下 icmpv6（协议号 58）不会自动放行，建议用 --icmp-type 精确放行 NDP（133=RS,134=RA,135=NS,136=NA）及 PTB（2）；NDP（133~137）会强制校验 Hop Limit == 255。\n" +
+			"映射地址规则：单地址或掩码 >= /96 的 ::ffff: 映射网段无损转为 IPv4，掩码 < /96 保留为 IPv6 并清零主机位。",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if ruleID == 0 {
 				return syntaxErrorf("--id must be > 0")
@@ -358,7 +367,7 @@ func (a *app) newRuleSetCmd() *cobra.Command {
 			if err != nil {
 				return syntaxErrorf("%v", err)
 			}
-			ipU32, plen, err := model.ParseIPv4CIDR(cidrStr)
+			fam, ip4, ip6, plen, err := model.ParseCIDR(cidrStr)
 			if err != nil {
 				return syntaxErrorf("%v", err)
 			}
@@ -368,6 +377,25 @@ func (a *app) newRuleSetCmd() *cobra.Command {
 			}
 
 			var portStart, portEnd uint16
+			hasICMPType := cmd.Flags().Changed("icmp-type")
+			hasICMPCode := cmd.Flags().Changed("icmp-code")
+			if hasICMPType || hasICMPCode {
+				if !proto.HasICMPTypeCode() {
+					return syntaxErrorf("--icmp-type/--icmp-code only allowed for icmp(1) or icmpv6(58)")
+				}
+				if cmd.Flags().Changed("dport") {
+					return syntaxErrorf("--icmp-type/--icmp-code cannot be used together with --dport")
+				}
+				if hasICMPCode && !hasICMPType {
+					return syntaxErrorf("--icmp-code requires --icmp-type")
+				}
+				if hasICMPType && (icmpType < 0 || icmpType > 255) {
+					return syntaxErrorf("invalid --icmp-type %d: must be in [0, 255]", icmpType)
+				}
+				if hasICMPCode && (icmpCode < 0 || icmpCode > 255) {
+					return syntaxErrorf("invalid --icmp-code %d: must be in [0, 255]", icmpCode)
+				}
+			}
 			if proto.HasPorts() {
 				if strings.TrimSpace(dportStr) == "" {
 					return syntaxErrorf("--dport is required for port-based protocols (e.g. tcp/udp/sctp/dccp/udplite; supports 80, 1000-2000, any)")
@@ -383,11 +411,21 @@ func (a *app) newRuleSetCmd() *cobra.Command {
 				Ifindex:      ifindex,
 				ListType:     lt,
 				Direction:    dir,
-				PeerIP:       ipU32,
+				Family:       fam,
+				PeerIP:       ip4,
+				PeerIPv6:     ip6,
 				PrefixLen:    plen,
 				Protocol:     proto,
 				DstPortStart: portStart,
 				DstPortEnd:   portEnd,
+				HasICMPType:  hasICMPType,
+				HasICMPCode:  hasICMPCode,
+			}
+			if hasICMPType {
+				rule.ICMPType = uint8(icmpType)
+			}
+			if hasICMPCode {
+				rule.ICMPCode = uint8(icmpCode)
 			}
 
 			return a.withClient(cmd.Context(), true, func(ctx context.Context, cli firewallv1.FirewallServiceClient) error {
@@ -417,9 +455,11 @@ func (a *app) newRuleSetCmd() *cobra.Command {
 	cmd.Flags().Uint64Var(&ruleID, "id", 0, "规则 ID（单网卡内唯一，同 ID 覆盖）")
 	cmd.Flags().StringVar(&listStr, "list", "", "名单类型: black/white")
 	cmd.Flags().StringVar(&dirStr, "dir", "", "方向: ingress/egress")
-	cmd.Flags().StringVar(&cidrStr, "cidr", "", "对端 IPv4 或 CIDR（如 10.0.0.1 或 10.0.0.0/24）")
-	cmd.Flags().StringVar(&protoStr, "proto", "", "协议: 已知协议名（tcp/udp/icmp/sctp/dccp/udplite/gre/esp/ah/igmp/ospf/vrrp/ipip）或 IANA 协议号（1-255）")
+	cmd.Flags().StringVar(&cidrStr, "cidr", "", "对端 IPv4/IPv6 或 CIDR（如 10.0.0.0/24、2001:db8::/32、::/0）")
+	cmd.Flags().StringVar(&protoStr, "proto", "", "协议: 已知协议名（tcp/udp/icmp/icmpv6/sctp/dccp/udplite/gre/esp/ah/igmp/egp/ospf/vrrp/ipip）或 IANA 协议号（1-255）")
 	cmd.Flags().StringVar(&dportStr, "dport", "", "目的端口或区间（如 80、1000-2000、any；无端口协议省略）")
+	cmd.Flags().IntVar(&icmpType, "icmp-type", -1, "可选 ICMP/ICMPv6 Type（0-255，仅 icmp/icmpv6；如 133=RS,134=RA,135=NS,136=NA,137=Redirect,2=PTB）")
+	cmd.Flags().IntVar(&icmpCode, "icmp-code", -1, "可选 ICMP/ICMPv6 Code（0-255，须同时指定 --icmp-type）")
 
 	_ = cmd.MarkFlagRequired("nic")
 	_ = cmd.MarkFlagRequired("id")
@@ -520,7 +560,7 @@ func (a *app) newRuleListCmd() *cobra.Command {
 				}
 
 				tw := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-				fmt.Fprintln(tw, "ID\tNIC\tLIST\tDIR\tCIDR\tPROTO\tDPORT")
+				fmt.Fprintln(tw, "ID\tNIC\tLIST\tDIR\tCIDR\tPROTO\tDPORT/ICMP")
 
 				var shown int
 				truncated := false
@@ -546,9 +586,9 @@ func (a *app) newRuleListCmd() *cobra.Command {
 							a.ifaces.ResolveName(r.Ifindex),
 							formatProtoList(r.ListType),
 							formatProtoDir(r.Direction),
-							model.FormatCIDR(r.PeerIp, uint8(r.Prefixlen)),
+							formatProtoCIDR(r.Family, r.PeerIp, r.PeerIpV6, r.Prefixlen),
 							formatProtoProtocol(r.Protocol),
-							formatPortDisplay(r.Protocol, r.DstPortStart, r.DstPortEnd),
+							formatRuleMatchDisplay(r),
 						)
 						shown++
 					}
@@ -617,15 +657,15 @@ func (a *app) newLogWatchCmd() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					fmt.Fprintf(a.out, "ts_ns=%d nic=%s dir=%s mode=%s reason=%s proto=%s src=%s:%d dst=%s:%d\n",
+					fmt.Fprintf(a.out, "ts_ns=%d nic=%s dir=%s mode=%s reason=%s proto=%s src=%s dst=%s\n",
 						ev.TimestampNs,
 						a.ifaces.ResolveName(ev.Ifindex),
 						formatProtoDir(ev.Direction),
 						formatProtoMode(ev.Mode),
 						formatProtoReason(ev.Reason),
 						formatProtoProtocol(ev.Protocol),
-						model.FormatIPv4HostU32(ev.SrcIp), ev.SrcPort,
-						model.FormatIPv4HostU32(ev.DstIp), ev.DstPort,
+						formatLogEndpoint(ev.Family, ev.SrcIp, ev.SrcIpV6, ev.SrcPort),
+						formatLogEndpoint(ev.Family, ev.DstIp, ev.DstIpV6, ev.DstPort),
 					)
 				}
 			})
@@ -701,12 +741,17 @@ func (a *app) newDebugKernelRulesCmd() *cobra.Command {
 
 					if len(resp.NicStates) > 0 {
 						stTW := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-						fmt.Fprintln(stTW, "NIC\tKERNEL_MODE\tMASK_BITMAP")
+						fmt.Fprintln(stTW, "NIC\tKERNEL_MODE\tMASK_BITMAP\tIPV6_MASKS")
 						for _, st := range resp.NicStates {
-							fmt.Fprintf(stTW, "%s\t%s\t0x%08x\n",
+							var bm6 [4]uint32
+							for i := 0; i < 4 && i < len(st.Ipv6MaskBitmap); i++ {
+								bm6[i] = st.Ipv6MaskBitmap[i]
+							}
+							fmt.Fprintf(stTW, "%s\t%s\t0x%08x\t%s\n",
 								a.ifaces.ResolveName(st.Ifindex),
 								formatProtoMode(st.Mode),
 								st.MaskBitmap,
+								model.FormatMask6Bitmap(bm6),
 							)
 						}
 						_ = stTW.Flush()
@@ -724,14 +769,14 @@ func (a *app) newDebugKernelRulesCmd() *cobra.Command {
 							cancel()
 							break
 						}
-						fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d/%d\t%d\n",
+						fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%d\n",
 							a.ifaces.ResolveName(e.Ifindex),
 							formatProtoList(e.ListType),
 							formatProtoDir(e.Direction),
 							formatProtoProtocol(e.Protocol),
-							model.FormatCIDR(e.PeerIp, uint8(e.IpMasklen)),
+							formatProtoCIDR(e.Family, e.PeerIp, e.PeerIpV6, e.IpMasklen),
 							e.AddrId,
-							e.DstPort, e.PortMasklen,
+							formatKernelMatchPrefix(e.Protocol, e.DstPort, e.PortMasklen),
 							e.HitCount,
 						)
 						shown++
@@ -758,13 +803,13 @@ func (a *app) newDebugKernelRulesCmd() *cobra.Command {
 }
 
 func (a *app) newDebugConntrackCmd() *cobra.Command {
-	var nicName, protoStr string
+	var nicName, protoStr, familyStr string
 	var limit int
 	var showAll bool
 
 	cmd := &cobra.Command{
 		Use:   "conntrack",
-		Short: "直读内核 conntrack_map 查看归一化连接状态条目",
+		Short: "直读内核 conntrack_map / conntrack6_map 查看归一化连接状态条目",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			effLimit, err := resolveListLimit(cmd, limit, showAll)
@@ -786,11 +831,20 @@ func (a *app) newDebugConntrackCmd() *cobra.Command {
 				}
 				protoFilter = p.ToProto()
 			}
+			var famProto firewallv1.IpFamily
+			if strings.TrimSpace(familyStr) != "" {
+				fam, err := model.ParseIpFamily(familyStr)
+				if err != nil {
+					return syntaxErrorf("%v", err)
+				}
+				famProto = fam.ToProto()
+			}
 
 			req := &firewallv1.DebugListConntrackRequest{
 				Ifindex:  ifindex,
 				Protocol: protoFilter,
 				Limit:    uint32(effLimit),
+				Family:   famProto,
 			}
 
 			return a.withClient(cmd.Context(), false, func(ctx context.Context, cli firewallv1.FirewallServiceClient) error {
@@ -831,8 +885,8 @@ func (a *app) newDebugConntrackCmd() *cobra.Command {
 						fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 							a.ifaces.ResolveName(e.Ifindex),
 							formatProtoProtocol(e.Protocol),
-							formatEndpoint(e.Protocol, e.IpA, e.PortA),
-							formatEndpoint(e.Protocol, e.IpB, e.PortB),
+							formatEndpoint(e.Protocol, e.Family, e.IpA, e.IpAV6, e.PortA),
+							formatEndpoint(e.Protocol, e.Family, e.IpB, e.IpBV6, e.PortB),
 							formatCTState(e.Flags),
 							formatDurationMs(e.IdleMs),
 							formatTTLMs(e.TtlMs),
@@ -845,7 +899,7 @@ func (a *app) newDebugConntrackCmd() *cobra.Command {
 				}
 				_ = tw.Flush()
 				if shown == 0 {
-					fmt.Fprintln(a.out, "（内核 conntrack_map 无匹配连接条目）")
+					fmt.Fprintln(a.out, formatEmptyConntrackMsg(famProto))
 				} else if truncated {
 					fmt.Fprintf(a.out, "\n提示: 已展示前 %d 条（结果已截断），查看全部请加 --all 或调整 --limit <N>\n", effLimit)
 				}
@@ -856,6 +910,7 @@ func (a *app) newDebugConntrackCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&nicName, "nic", "", "按网卡名过滤（省略则查看全部已挂载网卡）")
 	cmd.Flags().StringVar(&protoStr, "proto", "", "按协议过滤（已知协议名或 IANA 协议号 1-255）")
+	cmd.Flags().StringVar(&familyStr, "family", "", "按地址族过滤: v4/v6（省略则先扫 IPv4、未满 limit 再扫 IPv6）")
 	cmd.Flags().IntVar(&limit, "limit", config.DefaultCLIListLimit, "最多显示条目数（0 表示不限制）")
 	cmd.Flags().BoolVar(&showAll, "all", false, "显示全部连接条目（与 --limit 互斥）")
 	return cmd
@@ -963,12 +1018,79 @@ func formatPortDisplay(p uint32, start, end uint32) string {
 	return fmt.Sprintf("%d-%d", start, end)
 }
 
-func formatEndpoint(proto, hostIP, port uint32) string {
-	ipStr := model.FormatIPv4HostU32(hostIP)
+func formatRuleMatchDisplay(r *firewallv1.Rule) string {
+	if r == nil {
+		return "-"
+	}
+	if r.Protocol > 0 && r.Protocol <= 255 && model.Protocol(r.Protocol).HasICMPTypeCode() {
+		if r.IcmpType == nil {
+			return "-"
+		}
+		if r.IcmpCode == nil {
+			return fmt.Sprintf("type=%d", *r.IcmpType)
+		}
+		return fmt.Sprintf("type=%d,code=%d", *r.IcmpType, *r.IcmpCode)
+	}
+	return formatPortDisplay(r.Protocol, r.DstPortStart, r.DstPortEnd)
+}
+
+func formatKernelMatchPrefix(proto, dstPort, masklen uint32) string {
+	if proto > 0 && proto <= 255 && model.Protocol(proto).HasICMPTypeCode() {
+		icmpType := (dstPort >> 8) & 0xFF
+		icmpCode := dstPort & 0xFF
+		switch masklen {
+		case 0:
+			return "any/0"
+		case 8:
+			return fmt.Sprintf("type=%d/8", icmpType)
+		case 16:
+			return fmt.Sprintf("type=%d,code=%d/16", icmpType, icmpCode)
+		}
+	}
+	return fmt.Sprintf("%d/%d", dstPort, masklen)
+}
+
+func formatProtoIP(family firewallv1.IpFamily, ipv4 uint32, ipv6 []byte) string {
+	if family == firewallv1.IpFamily_IP_FAMILY_IPV6 && len(ipv6) == 16 {
+		var b [16]byte
+		copy(b[:], ipv6)
+		return model.FormatIPv6(b)
+	}
+	return model.FormatIPv4HostU32(ipv4)
+}
+
+func formatProtoCIDR(family firewallv1.IpFamily, ipv4 uint32, ipv6 []byte, prefixLen uint32) string {
+	return fmt.Sprintf("%s/%d", formatProtoIP(family, ipv4, ipv6), prefixLen)
+}
+
+func formatLogEndpoint(family firewallv1.IpFamily, ipv4 uint32, ipv6 []byte, port uint32) string {
+	ipStr := formatProtoIP(family, ipv4, ipv6)
+	if family == firewallv1.IpFamily_IP_FAMILY_IPV6 {
+		return fmt.Sprintf("[%s]:%d", ipStr, port)
+	}
+	return fmt.Sprintf("%s:%d", ipStr, port)
+}
+
+func formatEndpoint(proto uint32, family firewallv1.IpFamily, ipv4 uint32, ipv6 []byte, port uint32) string {
+	ipStr := formatProtoIP(family, ipv4, ipv6)
 	if proto > 0 && proto <= 255 && model.Protocol(proto).HasPorts() {
+		if family == firewallv1.IpFamily_IP_FAMILY_IPV6 {
+			return fmt.Sprintf("[%s]:%d", ipStr, port)
+		}
 		return fmt.Sprintf("%s:%d", ipStr, port)
 	}
 	return ipStr
+}
+
+func formatEmptyConntrackMsg(family firewallv1.IpFamily) string {
+	switch family {
+	case firewallv1.IpFamily_IP_FAMILY_IPV4:
+		return "（内核 conntrack_map 无匹配连接条目）"
+	case firewallv1.IpFamily_IP_FAMILY_IPV6:
+		return "（内核 conntrack6_map 无匹配连接条目）"
+	default:
+		return "（内核 conntrack_map / conntrack6_map 无匹配连接条目）"
+	}
 }
 
 func formatCTState(flags uint32) string {

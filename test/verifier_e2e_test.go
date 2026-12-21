@@ -19,7 +19,9 @@ func TestKernelVerifierLoadAndOverrides(t *testing.T) {
 	objs, err := bpf.Load(bpf.Options{
 		NicMapSize:      32,
 		CTMapSize:       1024,
+		CT6MapSize:      512,
 		AddrMapSize:     1024,
+		Addr6MapSize:    1024,
 		RuleMapSize:     2048,
 		TCPTimeout:      900 * time.Second,
 		TCPCloseTimeout: 5 * time.Second,
@@ -40,7 +42,9 @@ func TestKernelVerifierLoadAndOverrides(t *testing.T) {
 	}
 	if objs.NicStateMap.MaxEntries() != 32 ||
 		objs.ConntrackMap.MaxEntries() != 1024 ||
+		objs.Conntrack6Map.MaxEntries() != 512 ||
 		objs.AddrIdMap.MaxEntries() != 1024 ||
+		objs.Addr6IdMap.MaxEntries() != 1024 ||
 		objs.RuleLpmMap.MaxEntries() != 2048 {
 		t.Fatal("kernel map max_entries mismatch options")
 	}

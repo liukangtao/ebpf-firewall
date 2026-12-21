@@ -55,7 +55,7 @@ type FirewallServiceClient interface {
 	SubscribeBlockLogs(ctx context.Context, in *SubscribeBlockLogsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[BlockLogEvent], error)
 	// DebugListKernelRules 调试接口：直读内核 eBPF Map 状态与拆编后的实际规则条目。
 	DebugListKernelRules(ctx context.Context, in *DebugListKernelRulesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DebugListKernelRulesResponse], error)
-	// DebugListConntrack 调试接口：直读内核 conntrack_map 归一化连接条目（支持按网卡、协议及上限提前停扫）。
+	// DebugListConntrack 调试接口：直读内核 conntrack_map / conntrack6_map 归一化连接条目（支持按网卡、协议、地址族及上限提前停扫）。
 	DebugListConntrack(ctx context.Context, in *DebugListConntrackRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DebugListConntrackResponse], error)
 }
 
@@ -233,7 +233,7 @@ type FirewallServiceServer interface {
 	SubscribeBlockLogs(*SubscribeBlockLogsRequest, grpc.ServerStreamingServer[BlockLogEvent]) error
 	// DebugListKernelRules 调试接口：直读内核 eBPF Map 状态与拆编后的实际规则条目。
 	DebugListKernelRules(*DebugListKernelRulesRequest, grpc.ServerStreamingServer[DebugListKernelRulesResponse]) error
-	// DebugListConntrack 调试接口：直读内核 conntrack_map 归一化连接条目（支持按网卡、协议及上限提前停扫）。
+	// DebugListConntrack 调试接口：直读内核 conntrack_map / conntrack6_map 归一化连接条目（支持按网卡、协议、地址族及上限提前停扫）。
 	DebugListConntrack(*DebugListConntrackRequest, grpc.ServerStreamingServer[DebugListConntrackResponse]) error
 	mustEmbedUnimplementedFirewallServiceServer()
 }

@@ -312,10 +312,16 @@ func (s *FirewallServer) SubscribeBlockLogs(req *firewallv1.SubscribeBlockLogsRe
 				Mode:        ev.Mode.ToProto(),
 				Reason:      ev.Reason.ToProto(),
 				Protocol:    ev.Protocol.ToProto(),
-				SrcIp:       ev.SrcIP,
-				DstIp:       ev.DstIP,
+				Family:      ev.Family.ToProto(),
 				SrcPort:     uint32(ev.SrcPort),
 				DstPort:     uint32(ev.DstPort),
+			}
+			if ev.Family == model.FamilyIPv6 {
+				pbEv.SrcIpV6 = append([]byte(nil), ev.SrcIPv6[:]...)
+				pbEv.DstIpV6 = append([]byte(nil), ev.DstIPv6[:]...)
+			} else {
+				pbEv.SrcIp = ev.SrcIP
+				pbEv.DstIp = ev.DstIP
 			}
 			if err := stream.Send(pbEv); err != nil {
 				return toGRPCError(err)
@@ -341,9 +347,10 @@ func (s *FirewallServer) DebugListKernelRules(
 	states := make([]*firewallv1.KernelNicState, 0, len(snap.NicStates))
 	for _, st := range snap.NicStates {
 		states = append(states, &firewallv1.KernelNicState{
-			Ifindex:    st.Ifindex,
-			Mode:       st.Mode.ToProto(),
-			MaskBitmap: st.MaskBitmap,
+			Ifindex:        st.Ifindex,
+			Mode:           st.Mode.ToProto(),
+			MaskBitmap:     st.MaskBitmap,
+			Ipv6MaskBitmap: []uint32{st.Mask6Bitmap[0], st.Mask6Bitmap[1], st.Mask6Bitmap[2], st.Mask6Bitmap[3]},
 		})
 	}
 
@@ -364,18 +371,28 @@ func (s *FirewallServer) DebugListKernelRules(
 		}
 		entries := make([]*firewallv1.KernelRuleEntry, 0, end-start)
 		for _, e := range snap.Entries[start:end] {
-			entries = append(entries, &firewallv1.KernelRuleEntry{
+			fam := e.Family
+			if fam == 0 {
+				fam = model.FamilyIPv4
+			}
+			pe := &firewallv1.KernelRuleEntry{
 				Ifindex:     e.Ifindex,
 				ListType:    e.ListType.ToProto(),
 				Direction:   e.Direction.ToProto(),
 				Protocol:    e.Protocol.ToProto(),
 				AddrId:      e.AddrID,
-				PeerIp:      e.PeerIP,
+				Family:      fam.ToProto(),
 				IpMasklen:   e.IPMasklen,
 				DstPort:     e.DstPort,
 				PortMasklen: e.PortMasklen,
 				HitCount:    e.HitCount,
-			})
+			}
+			if fam == model.FamilyIPv6 {
+				pe.PeerIpV6 = append([]byte(nil), e.PeerIPv6[:]...)
+			} else {
+				pe.PeerIp = e.PeerIP
+			}
+			entries = append(entries, pe)
 		}
 
 		resp := &firewallv1.DebugListKernelRulesResponse{Entries: entries}
@@ -394,16 +411,24 @@ func (s *FirewallServer) DebugListConntrack(
 	stream firewallv1.FirewallService_DebugListConntrackServer,
 ) error {
 	var ifindexFilter, protoFilter, limit uint32
+	var familyFilter model.IpFamily
 	if req != nil {
 		ifindexFilter = req.Ifindex
 		protoFilter = req.Protocol
 		limit = req.Limit
+		if req.Family != firewallv1.IpFamily_IP_FAMILY_UNSPECIFIED {
+			fam, err := model.IpFamilyFromProto(req.Family)
+			if err != nil {
+				return status.Error(codes.InvalidArgument, err.Error())
+			}
+			familyFilter = fam
+		}
 	}
 	if protoFilter > 255 {
 		return status.Errorf(codes.InvalidArgument, "protocol %d out of [0, 255]", protoFilter)
 	}
 
-	entries, err := s.eng.DebugListConntrack(ifindexFilter, uint8(protoFilter), limit)
+	entries, err := s.eng.DebugListConntrack(ifindexFilter, uint8(protoFilter), familyFilter, limit)
 	if err != nil {
 		return toGRPCError(err)
 	}
@@ -418,10 +443,13 @@ func (s *FirewallServer) DebugListConntrack(
 		}
 		chunk := make([]*firewallv1.ConntrackEntry, 0, end-start)
 		for _, e := range entries[start:end] {
-			chunk = append(chunk, &firewallv1.ConntrackEntry{
+			fam := e.Family
+			if fam == 0 {
+				fam = model.FamilyIPv4
+			}
+			pe := &firewallv1.ConntrackEntry{
 				Ifindex:    e.Ifindex,
-				IpA:        e.IPA,
-				IpB:        e.IPB,
+				Family:     fam.ToProto(),
 				PortA:      uint32(e.PortA),
 				PortB:      uint32(e.PortB),
 				Protocol:   e.Protocol.ToProto(),
@@ -429,7 +457,15 @@ func (s *FirewallServer) DebugListConntrack(
 				Flags:      e.Flags,
 				IdleMs:     e.IdleMs,
 				TtlMs:      e.TTLMs,
-			})
+			}
+			if fam == model.FamilyIPv6 {
+				pe.IpAV6 = append([]byte(nil), e.IPAv6[:]...)
+				pe.IpBV6 = append([]byte(nil), e.IPBv6[:]...)
+			} else {
+				pe.IpA = e.IPA
+				pe.IpB = e.IPB
+			}
+			chunk = append(chunk, pe)
 		}
 		if err := stream.Send(&firewallv1.DebugListConntrackResponse{Entries: chunk}); err != nil {
 			return toGRPCError(err)

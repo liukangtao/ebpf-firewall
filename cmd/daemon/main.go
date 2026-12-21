@@ -88,7 +88,7 @@ func runDaemon(cfg config.DaemonConfig) error {
 		logger.Warn("cleaned residual TC filters from previous run", "count", swept)
 	}
 
-	// 3. 加载共享 eBPF 程序与 5 张核心 Map（注入启动参数覆写的容量上限与 .rodata 超时常量）。
+	// 3. 加载共享 eBPF 程序与 7 张 BPF Map（6 张核心数据 Map + 1 张 Perf 事件表）。
 	bpfObjs, err := bpf.Load(cfg.ToBPFOptions())
 	if err != nil {
 		logger.Error("failed to load eBPF objects", "err", err)

@@ -68,6 +68,30 @@ func (s *bpfMapStore) IterAddrIDs(fn func(key bpf.AddrIdKey, addrID uint32) bool
 	return iter.Err()
 }
 
+func (s *bpfMapStore) PutAddr6ID(key bpf.Addr6IdKey, addrID uint32) error {
+	return s.objs.Addr6IdMap.Put(key, addrID)
+}
+
+func (s *bpfMapStore) DelAddr6ID(key bpf.Addr6IdKey) error {
+	err := s.objs.Addr6IdMap.Delete(key)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (s *bpfMapStore) IterAddr6IDs(fn func(key bpf.Addr6IdKey, addrID uint32) bool) error {
+	iter := s.objs.Addr6IdMap.Iterate()
+	var k bpf.Addr6IdKey
+	var v uint32
+	for iter.Next(&k, &v) {
+		if !fn(k, v) {
+			break
+		}
+	}
+	return iter.Err()
+}
+
 func (s *bpfMapStore) PutRule(key bpf.RuleLpmKey, val bpf.RuleLpmVal) error {
 	return s.objs.RuleLpmMap.Put(key, val)
 }
@@ -126,6 +150,37 @@ func (s *bpfMapStore) DelConntrack(key bpf.ConntrackKey) error {
 func (s *bpfMapStore) CountConntrack() (uint64, error) {
 	iter := s.objs.ConntrackMap.Iterate()
 	var k bpf.ConntrackKey
+	var v bpf.ConntrackVal
+	var count uint64
+	for iter.Next(&k, &v) {
+		count++
+	}
+	return count, iter.Err()
+}
+
+func (s *bpfMapStore) IterConntrack6(fn func(key bpf.Conntrack6Key, val bpf.ConntrackVal) bool) error {
+	iter := s.objs.Conntrack6Map.Iterate()
+	var k bpf.Conntrack6Key
+	var v bpf.ConntrackVal
+	for iter.Next(&k, &v) {
+		if !fn(k, v) {
+			break
+		}
+	}
+	return iter.Err()
+}
+
+func (s *bpfMapStore) DelConntrack6(key bpf.Conntrack6Key) error {
+	err := s.objs.Conntrack6Map.Delete(key)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (s *bpfMapStore) CountConntrack6() (uint64, error) {
+	iter := s.objs.Conntrack6Map.Iterate()
+	var k bpf.Conntrack6Key
 	var v bpf.ConntrackVal
 	var count uint64
 	for iter.Next(&k, &v) {

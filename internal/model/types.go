@@ -293,7 +293,74 @@ func DirectionFromProto(d firewallv1.Direction) (Direction, error) {
 	}
 }
 
-// Protocol 直接采用标准 IANA IPv4 协议号（1~255）。
+// IpFamily 表示规则、事件与调试条目所属 IP 地址族。
+type IpFamily uint8
+
+const (
+	FamilyIPv4 IpFamily = 4
+	FamilyIPv6 IpFamily = 6
+)
+
+func (f IpFamily) Valid() bool {
+	return f == FamilyIPv4 || f == FamilyIPv6
+}
+
+func (f IpFamily) String() string {
+	switch f {
+	case FamilyIPv4:
+		return "ipv4"
+	case FamilyIPv6:
+		return "ipv6"
+	default:
+		return fmt.Sprintf("unknown(%d)", f)
+	}
+}
+
+func ParseIpFamily(s string) (IpFamily, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "4", "v4", "ipv4":
+		return FamilyIPv4, nil
+	case "6", "v6", "ipv6":
+		return FamilyIPv6, nil
+	default:
+		return 0, fmt.Errorf("invalid ip family %q: expected v4/v6", s)
+	}
+}
+
+func (f IpFamily) ToProto() firewallv1.IpFamily {
+	switch f {
+	case FamilyIPv4:
+		return firewallv1.IpFamily_IP_FAMILY_IPV4
+	case FamilyIPv6:
+		return firewallv1.IpFamily_IP_FAMILY_IPV6
+	default:
+		return firewallv1.IpFamily_IP_FAMILY_UNSPECIFIED
+	}
+}
+
+func IpFamilyFromProto(f firewallv1.IpFamily) (IpFamily, error) {
+	switch f {
+	case firewallv1.IpFamily_IP_FAMILY_IPV4:
+		return FamilyIPv4, nil
+	case firewallv1.IpFamily_IP_FAMILY_IPV6:
+		return FamilyIPv6, nil
+	default:
+		return 0, fmt.Errorf("unspecified or invalid ip family %v", f)
+	}
+}
+
+func IpFamilyFromBPF(v uint8) (IpFamily, error) {
+	switch v {
+	case bpf.FamilyIPv4:
+		return FamilyIPv4, nil
+	case bpf.FamilyIPv6:
+		return FamilyIPv6, nil
+	default:
+		return 0, fmt.Errorf("unknown bpf ip family %d", v)
+	}
+}
+
+// Protocol 直接采用标准 IANA 协议号（1~255）。
 // 常见协议名称由用户态展示层负责翻译，未命名协议号直接以十进制数字展示。
 type Protocol uint8
 
@@ -308,6 +375,7 @@ const (
 	ProtoGRE     Protocol = 47
 	ProtoESP     Protocol = 50
 	ProtoAH      Protocol = 51
+	ProtoICMPv6  Protocol = 58
 	ProtoOSPF    Protocol = 89
 	ProtoVRRP    Protocol = 112
 	ProtoSCTP    Protocol = 132
@@ -325,6 +393,7 @@ var knownProtoNames = map[Protocol]string{
 	ProtoGRE:     "gre",
 	ProtoESP:     "esp",
 	ProtoAH:      "ah",
+	ProtoICMPv6:  "icmpv6",
 	ProtoOSPF:    "ospf",
 	ProtoVRRP:    "vrrp",
 	ProtoSCTP:    "sctp",
@@ -347,6 +416,11 @@ func (p Protocol) Valid() bool {
 // HasPorts 判断协议是否携带 L4 源/目的端口（前 4 字节为端口）。
 func (p Protocol) HasPorts() bool {
 	return p == ProtoTCP || p == ProtoUDP || p == ProtoSCTP || p == ProtoDCCP || p == ProtoUDPLite
+}
+
+// HasICMPTypeCode 判断协议是否支持按 ICMP/ICMPv6 Type 与 Code 细粒度匹配。
+func (p Protocol) HasICMPTypeCode() bool {
+	return p == ProtoICMP || p == ProtoICMPv6
 }
 
 // String 返回已知协议名；未命名协议号直接返回十进制数字字符串。
@@ -457,20 +531,31 @@ func (r BlockReason) ToProto() firewallv1.BlockReason {
 }
 
 // Rule 表示控制面与守护进程内存中保存的原始防火墙规则。
-// PeerIP 为标准 32 位大端无符号数值（例如 10.0.0.1 对应 0x0A000001）。
+// Family 为 0 时按 IPv4 处理（兼容历史构造）；IPv4 的 PeerIP 为 32 位大端数值，
+// IPv6 的 PeerIPv6 为 16 字节大端网络序字节数组。
 type Rule struct {
 	RuleID       uint64
 	Ifindex      uint32
 	ListType     ListType
 	Direction    Direction
+	Family       IpFamily
 	PeerIP       uint32
+	PeerIPv6     [16]byte
 	PrefixLen    uint8
 	Protocol     Protocol
 	DstPortStart uint16
 	DstPortEnd   uint16
+	HasICMPType  bool
+	ICMPType     uint8
+	HasICMPCode  bool
+	ICMPCode     uint8
 }
 
-// NormalizeAndValidate 校验规则合法性并返回主机位已按掩码截断、ICMP 端口已归零的规范化规则。
+// NormalizeAndValidate 校验规则合法性并返回已规范化的规则：
+// - IPv4 映射网段（前 96 位为 ::ffff:0:0 且 prefixlen>=96）无损转为 IPv4（prefixlen-96）；
+// - prefixlen<96 的映射网段保留为 IPv6 并按掩码清零主机位；
+// - 无端口协议目的端口范围统一归零；
+// - ICMP/ICMPv6 可选校验 Type/Code 匹配（指定 Code 必同时指定 Type），其他协议禁止设置。
 func (r Rule) NormalizeAndValidate() (Rule, error) {
 	if r.RuleID == 0 {
 		return Rule{}, errors.New("rule_id must be > 0")
@@ -484,15 +569,44 @@ func (r Rule) NormalizeAndValidate() (Rule, error) {
 	if !r.Direction.Valid() {
 		return Rule{}, fmt.Errorf("rule %d: invalid direction", r.RuleID)
 	}
-	if r.PrefixLen > 32 {
-		return Rule{}, fmt.Errorf("rule %d: prefixlen %d out of [0, 32]", r.RuleID, r.PrefixLen)
-	}
 	if !r.Protocol.Valid() {
 		return Rule{}, fmt.Errorf("rule %d: invalid protocol", r.RuleID)
 	}
 
 	out := r
-	out.PeerIP = MaskIPv4HostU32(r.PeerIP, r.PrefixLen)
+	if out.Family == 0 {
+		out.Family = FamilyIPv4
+	}
+	switch out.Family {
+	case FamilyIPv4:
+		if out.PeerIPv6 != ([16]byte{}) {
+			return Rule{}, fmt.Errorf("rule %d: ipv4 rule must not set peer_ip_v6", r.RuleID)
+		}
+		if out.PrefixLen > 32 {
+			return Rule{}, fmt.Errorf("rule %d: prefixlen %d out of [0, 32]", r.RuleID, r.PrefixLen)
+		}
+		out.PeerIP = MaskIPv4HostU32(out.PeerIP, out.PrefixLen)
+	case FamilyIPv6:
+		if out.PeerIP != 0 {
+			return Rule{}, fmt.Errorf("rule %d: ipv6 rule must not set peer_ip", r.RuleID)
+		}
+		if out.PrefixLen > 128 {
+			return Rule{}, fmt.Errorf("rule %d: prefixlen %d out of [0, 128]", r.RuleID, r.PrefixLen)
+		}
+		if isIPv4MappedPrefix(out.PeerIPv6) && out.PrefixLen >= 96 {
+			v4 := binary.BigEndian.Uint32(out.PeerIPv6[12:16])
+			v4Len := out.PrefixLen - 96
+			out.Family = FamilyIPv4
+			out.PeerIP = MaskIPv4HostU32(v4, v4Len)
+			out.PeerIPv6 = [16]byte{}
+			out.PrefixLen = v4Len
+		} else {
+			out.PeerIPv6 = MaskIPv6(out.PeerIPv6, out.PrefixLen)
+		}
+	default:
+		return Rule{}, fmt.Errorf("rule %d: invalid ip family %d", r.RuleID, out.Family)
+	}
+
 	if !out.Protocol.HasPorts() {
 		out.DstPortStart = 0
 		out.DstPortEnd = 0
@@ -500,25 +614,61 @@ func (r Rule) NormalizeAndValidate() (Rule, error) {
 		return Rule{}, fmt.Errorf("rule %d: dst_port_start (%d) > dst_port_end (%d)",
 			r.RuleID, r.DstPortStart, r.DstPortEnd)
 	}
+	if !out.Protocol.HasICMPTypeCode() {
+		if out.HasICMPType || out.HasICMPCode {
+			return Rule{}, fmt.Errorf("rule %d: icmp_type/icmp_code only allowed for icmp(1)/icmpv6(58)", r.RuleID)
+		}
+		out.ICMPType = 0
+		out.ICMPCode = 0
+	} else {
+		if out.HasICMPCode && !out.HasICMPType {
+			return Rule{}, fmt.Errorf("rule %d: icmp_code requires icmp_type", r.RuleID)
+		}
+		if !out.HasICMPType {
+			out.ICMPType = 0
+			out.HasICMPCode = false
+			out.ICMPCode = 0
+		} else if !out.HasICMPCode {
+			out.ICMPCode = 0
+		}
+	}
 	return out, nil
 }
 
 // ToProto 将内部 Rule 转换为 gRPC 消息体。
 func (r Rule) ToProto() *firewallv1.Rule {
-	return &firewallv1.Rule{
+	fam := r.Family
+	if fam == 0 {
+		fam = FamilyIPv4
+	}
+	pr := &firewallv1.Rule{
 		RuleId:       r.RuleID,
 		Ifindex:      r.Ifindex,
 		ListType:     r.ListType.ToProto(),
 		Direction:    r.Direction.ToProto(),
-		PeerIp:       r.PeerIP,
+		Family:       fam.ToProto(),
 		Prefixlen:    uint32(r.PrefixLen),
 		Protocol:     r.Protocol.ToProto(),
 		DstPortStart: uint32(r.DstPortStart),
 		DstPortEnd:   uint32(r.DstPortEnd),
 	}
+	if fam == FamilyIPv6 {
+		pr.PeerIpV6 = append([]byte(nil), r.PeerIPv6[:]...)
+	} else {
+		pr.PeerIp = r.PeerIP
+	}
+	if r.HasICMPType {
+		t := uint32(r.ICMPType)
+		pr.IcmpType = &t
+	}
+	if r.HasICMPCode {
+		c := uint32(r.ICMPCode)
+		pr.IcmpCode = &c
+	}
+	return pr
 }
 
-// RuleFromProto 将 gRPC Rule 转换为内部 Rule 并执行基础字段范围校验。
+// RuleFromProto 将 gRPC Rule 转换为内部 Rule 并执行向后兼容与冲突校验。
 func RuleFromProto(pr *firewallv1.Rule, streamIfindex uint32) (Rule, error) {
 	if pr == nil {
 		return Rule{}, errors.New("nil rule")
@@ -543,11 +693,67 @@ func RuleFromProto(pr *firewallv1.Rule, streamIfindex uint32) (Rule, error) {
 	if err != nil {
 		return Rule{}, fmt.Errorf("rule %d: %w", pr.RuleId, err)
 	}
-	if pr.Prefixlen > 32 {
-		return Rule{}, fmt.Errorf("rule %d: prefixlen %d out of [0, 32]", pr.RuleId, pr.Prefixlen)
-	}
 	if pr.DstPortStart > 65535 || pr.DstPortEnd > 65535 {
 		return Rule{}, fmt.Errorf("rule %d: port out of [0, 65535]", pr.RuleId)
+	}
+
+	var fam IpFamily
+	var ip6 [16]byte
+	switch pr.Family {
+	case firewallv1.IpFamily_IP_FAMILY_UNSPECIFIED:
+		switch len(pr.PeerIpV6) {
+		case 0:
+			fam = FamilyIPv4
+		case 16:
+			if pr.PeerIp != 0 {
+				return Rule{}, fmt.Errorf("rule %d: peer_ip and peer_ip_v6 cannot both be set", pr.RuleId)
+			}
+			fam = FamilyIPv6
+			copy(ip6[:], pr.PeerIpV6)
+		default:
+			return Rule{}, fmt.Errorf("rule %d: peer_ip_v6 must be 16 bytes, got %d", pr.RuleId, len(pr.PeerIpV6))
+		}
+	case firewallv1.IpFamily_IP_FAMILY_IPV4:
+		if len(pr.PeerIpV6) != 0 {
+			return Rule{}, fmt.Errorf("rule %d: family=ipv4 conflicts with non-empty peer_ip_v6", pr.RuleId)
+		}
+		fam = FamilyIPv4
+	case firewallv1.IpFamily_IP_FAMILY_IPV6:
+		if pr.PeerIp != 0 {
+			return Rule{}, fmt.Errorf("rule %d: family=ipv6 conflicts with non-zero peer_ip", pr.RuleId)
+		}
+		if len(pr.PeerIpV6) != 16 {
+			return Rule{}, fmt.Errorf("rule %d: family=ipv6 requires 16-byte peer_ip_v6 (got %d)", pr.RuleId, len(pr.PeerIpV6))
+		}
+		fam = FamilyIPv6
+		copy(ip6[:], pr.PeerIpV6)
+	default:
+		return Rule{}, fmt.Errorf("rule %d: invalid ip family %v", pr.RuleId, pr.Family)
+	}
+
+	maxPrefix := uint32(32)
+	if fam == FamilyIPv6 {
+		maxPrefix = 128
+	}
+	if pr.Prefixlen > maxPrefix {
+		return Rule{}, fmt.Errorf("rule %d: prefixlen %d out of [0, %d]", pr.RuleId, pr.Prefixlen, maxPrefix)
+	}
+
+	var hasICMPType, hasICMPCode bool
+	var icmpType, icmpCode uint8
+	if pr.IcmpType != nil {
+		if *pr.IcmpType > 255 {
+			return Rule{}, fmt.Errorf("rule %d: icmp_type %d out of [0, 255]", pr.RuleId, *pr.IcmpType)
+		}
+		hasICMPType = true
+		icmpType = uint8(*pr.IcmpType)
+	}
+	if pr.IcmpCode != nil {
+		if *pr.IcmpCode > 255 {
+			return Rule{}, fmt.Errorf("rule %d: icmp_code %d out of [0, 255]", pr.RuleId, *pr.IcmpCode)
+		}
+		hasICMPCode = true
+		icmpCode = uint8(*pr.IcmpCode)
 	}
 
 	r := Rule{
@@ -555,13 +761,126 @@ func RuleFromProto(pr *firewallv1.Rule, streamIfindex uint32) (Rule, error) {
 		Ifindex:      ifidx,
 		ListType:     lt,
 		Direction:    dir,
+		Family:       fam,
 		PeerIP:       pr.PeerIp,
+		PeerIPv6:     ip6,
 		PrefixLen:    uint8(pr.Prefixlen),
 		Protocol:     proto,
 		DstPortStart: uint16(pr.DstPortStart),
 		DstPortEnd:   uint16(pr.DstPortEnd),
+		HasICMPType:  hasICMPType,
+		ICMPType:     icmpType,
+		HasICMPCode:  hasICMPCode,
+		ICMPCode:     icmpCode,
 	}
 	return r.NormalizeAndValidate()
+}
+
+func isIPv4MappedPrefix(ip [16]byte) bool {
+	return ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0 &&
+		ip[4] == 0 && ip[5] == 0 && ip[6] == 0 && ip[7] == 0 &&
+		ip[8] == 0 && ip[9] == 0 && ip[10] == 0xff && ip[11] == 0xff
+}
+
+// MaskIPv6 按 prefixLen（0~128）将大端网络序 IPv6 地址的多余主机位清零。
+func MaskIPv6(ip [16]byte, prefixLen uint8) [16]byte {
+	var out [16]byte
+	for i := 0; i < 4; i++ {
+		w := binary.BigEndian.Uint32(ip[i*4 : i*4+4])
+		lo := uint8(i * 32)
+		hi := lo + 32
+		if prefixLen >= hi {
+			// keep
+		} else if prefixLen <= lo {
+			w = 0
+		} else {
+			bits := prefixLen - lo
+			w &= uint32(0xFFFFFFFF) << (32 - bits)
+		}
+		binary.BigEndian.PutUint32(out[i*4:i*4+4], w)
+	}
+	return out
+}
+
+// ParseCIDR 自动识别 IPv4 与 IPv6 地址或 CIDR（单地址默认 /32 或 /128），
+// 并对合法 IPv4 映射网段执行统一规则：前 96 位匹配 ::ffff:0:0/96 且掩码>=96 无损转为 IPv4，<96 保留为 IPv6。
+func ParseCIDR(s string) (IpFamily, uint32, [16]byte, uint8, error) {
+	raw := strings.TrimSpace(s)
+	if raw == "" {
+		return 0, 0, [16]byte{}, 0, errors.New("empty ip/cidr")
+	}
+	if !strings.Contains(raw, "/") {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			return 0, 0, [16]byte{}, 0, fmt.Errorf("invalid IP address %q", s)
+		}
+		if addr.Zone() != "" {
+			return 0, 0, [16]byte{}, 0, fmt.Errorf("IPv6 zone id is not supported in %q", s)
+		}
+		if addr.Is4() {
+			b := addr.As4()
+			return FamilyIPv4, binary.BigEndian.Uint32(b[:]), [16]byte{}, 32, nil
+		}
+		if addr.Is4In6() {
+			b := addr.As4()
+			return FamilyIPv4, binary.BigEndian.Uint32(b[:]), [16]byte{}, 32, nil
+		}
+		return FamilyIPv6, 0, addr.As16(), 128, nil
+	}
+
+	pfx, err := netip.ParsePrefix(raw)
+	if err != nil {
+		return 0, 0, [16]byte{}, 0, fmt.Errorf("invalid CIDR %q: %w", s, err)
+	}
+	addr := pfx.Addr()
+	bits := pfx.Bits()
+	if addr.Is4() {
+		b := addr.As4()
+		return FamilyIPv4, MaskIPv4HostU32(binary.BigEndian.Uint32(b[:]), uint8(bits)), [16]byte{}, uint8(bits), nil
+	}
+	ip16 := addr.As16()
+	if isIPv4MappedPrefix(ip16) && bits >= 96 {
+		v4Len := uint8(bits - 96)
+		return FamilyIPv4, MaskIPv4HostU32(binary.BigEndian.Uint32(ip16[12:16]), v4Len), [16]byte{}, v4Len, nil
+	}
+	return FamilyIPv6, 0, MaskIPv6(ip16, uint8(bits)), uint8(bits), nil
+}
+
+// FormatIPv6 将 16 字节大端网络序 IPv6 地址格式化为标准压缩文本。
+func FormatIPv6(ip [16]byte) string {
+	return netip.AddrFrom16(ip).String()
+}
+
+// FormatIP 根据地址族格式化 IPv4 或 IPv6 地址文本。
+func FormatIP(family IpFamily, ipv4 uint32, ipv6 [16]byte) string {
+	if family == FamilyIPv6 {
+		return FormatIPv6(ipv6)
+	}
+	return FormatIPv4HostU32(ipv4)
+}
+
+// FormatFamilyCIDR 根据地址族格式化 CIDR 文本。
+func FormatFamilyCIDR(family IpFamily, ipv4 uint32, ipv6 [16]byte, prefixLen uint8) string {
+	return fmt.Sprintf("%s/%d", FormatIP(family, ipv4, ipv6), prefixLen)
+}
+
+// FormatMask6Bitmap 将内核 128 位 IPv6 掩码位图格式化为已启用掩码列表（如 /48,/64,/128）。
+func FormatMask6Bitmap(bm [4]uint32) string {
+	var parts []string
+	for w := 3; w >= 0; w-- {
+		if bm[w] == 0 {
+			continue
+		}
+		for bit := 31; bit >= 0; bit-- {
+			if bm[w]&(uint32(1)<<bit) != 0 {
+				parts = append(parts, fmt.Sprintf("/%d", w*32+bit+1))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, ",")
 }
 
 // MaskIPv4HostU32 按 prefixLen（0~32）将主机序 IPv4 数值（如 0x0A000001）的多余主机位清零。

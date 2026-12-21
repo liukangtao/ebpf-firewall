@@ -66,27 +66,33 @@ type BlockLog struct {
 	Mode        model.NicMode
 	Reason      model.BlockReason
 	Protocol    model.Protocol
+	Family      model.IpFamily
 	SrcIP       uint32
 	DstIP       uint32
+	SrcIPv6     [16]byte
+	DstIPv6     [16]byte
 	SrcPort     uint16
 	DstPort     uint16
 }
 
 // KernelNicState 描述直读 nic_state_map 的网卡状态。
 type KernelNicState struct {
-	Ifindex    uint32
-	Mode       model.NicMode
-	MaskBitmap uint32
+	Ifindex     uint32
+	Mode        model.NicMode
+	MaskBitmap  uint32
+	Mask6Bitmap [4]uint32
 }
 
-// KernelRuleEntry 描述直读 rule_lpm_map 与 addr_id_map 还原的内核拆编条目。
+// KernelRuleEntry 描述直读 rule_lpm_map 与 addr_id_map/addr6_id_map 还原的内核拆编条目。
 type KernelRuleEntry struct {
 	Ifindex     uint32
 	ListType    model.ListType
 	Direction   model.Direction
 	Protocol    model.Protocol
 	AddrID      uint32
+	Family      model.IpFamily
 	PeerIP      uint32
+	PeerIPv6    [16]byte
 	IPMasklen   uint32
 	DstPort     uint32
 	PortMasklen uint32
@@ -99,11 +105,14 @@ type KernelDebugSnapshot struct {
 	Entries   []KernelRuleEntry
 }
 
-// ConntrackEntry 描述直读 conntrack_map 并还原字节序后的归一化连接条目。
+// ConntrackEntry 描述直读 conntrack_map/conntrack6_map 并还原字节序后的归一化连接条目。
 type ConntrackEntry struct {
 	Ifindex    uint32
+	Family     model.IpFamily
 	IPA        uint32
 	IPB        uint32
+	IPAv6      [16]byte
+	IPBv6      [16]byte
 	PortA      uint16
 	PortB      uint16
 	Protocol   model.Protocol
@@ -121,6 +130,8 @@ type nicState struct {
 	compiledRefs   map[model.CompiledKey]uint64
 	maskCounts     [33]uint64
 	bitmap         uint32
+	mask6Counts    [129]uint64
+	bitmap6        [4]uint32
 	blacklistCount uint64
 	whitelistCount uint64
 }
@@ -164,6 +175,7 @@ type Engine struct {
 	addrs                 *addrTable
 	compiledAll           uint64
 	lastCTCount           uint64
+	lastCT6Count          uint64
 	nowMonotonic          func() uint64
 	linkReconcileInterval time.Duration
 
@@ -483,7 +495,7 @@ func (e *Engine) purgeCompiledRulesLocked(nic *nicState) error {
 
 	// 步骤 1：在 stateMu 锁外删除 rule_lpm_map；删除失败的条目保留在待清理集合，不扣减引用。
 	for ck := range nic.compiledRefs {
-		ak := addrKey{netIP: ck.CIDR.NetIP, maskLen: ck.CIDR.MaskLen}
+		ak := cidrAddrKey(ck.CIDR)
 		if aid, ok := e.addrs.lookupID(ak); ok {
 			rk, err := toBPFRuleKey(ck, aid)
 			if err != nil {
@@ -514,7 +526,7 @@ func (e *Engine) purgeCompiledRulesLocked(nic *nicState) error {
 			continue
 		}
 		if ent.refCount <= dec {
-			if err := e.maps.DelAddrID(toBPFAddrKey(ak)); err != nil {
+			if err := delAddrID(e.maps, ak); err != nil {
 				errs = append(errs, err)
 				for _, ck := range deletedByAddr[ak] {
 					delete(deletedRules, ck)
@@ -534,6 +546,7 @@ func (e *Engine) purgeCompiledRulesLocked(nic *nicState) error {
 		if p.deleted {
 			delete(e.addrs.byKey, p.key)
 			delete(e.addrs.usedID, p.id)
+			e.addrs.decFamily(p.key.family)
 		} else {
 			e.addrs.byKey[p.key] = addrEntry{id: p.id, refCount: p.newCount}
 		}
@@ -542,19 +555,30 @@ func (e *Engine) purgeCompiledRulesLocked(nic *nicState) error {
 		nic.compiledRefs = make(map[model.CompiledKey]uint64)
 		nic.maskCounts = [33]uint64{}
 		nic.bitmap = 0
+		nic.mask6Counts = [129]uint64{}
+		nic.bitmap6 = [4]uint32{}
 	} else {
 		for ck := range deletedRules {
 			delete(nic.compiledRefs, ck)
 		}
 		var maskCounts [33]uint64
 		var bitmap uint32
+		var mask6Counts [129]uint64
+		var bitmap6 [4]uint32
 		for ck := range nic.compiledRefs {
 			ml := ck.CIDR.MaskLen
-			maskCounts[ml]++
-			bitmap |= uint32(1) << (ml - 1)
+			if ck.CIDR.Family == model.FamilyIPv6 {
+				mask6Counts[ml]++
+				bitmap6[(ml-1)/32] |= uint32(1) << ((ml - 1) % 32)
+			} else {
+				maskCounts[ml]++
+				bitmap |= uint32(1) << (ml - 1)
+			}
 		}
 		nic.maskCounts = maskCounts
 		nic.bitmap = bitmap
+		nic.mask6Counts = mask6Counts
+		nic.bitmap6 = bitmap6
 	}
 	e.stateMu.Unlock()
 
@@ -626,7 +650,7 @@ func (e *Engine) SetNicMode(ctx context.Context, ifindex uint32, targetMode mode
 	if err != nil {
 		return NicSummary{}, err
 	}
-	if err := e.maps.PutNicState(ifindex, bpf.NicStateVal{Mode: bpfMode, MaskBitmap: nic.bitmap}); err != nil {
+	if err := e.maps.PutNicState(ifindex, bpf.NicStateVal{Mode: bpfMode, MaskBitmap: nic.bitmap, Mask6Bitmap: nic.bitmap6}); err != nil {
 		return NicSummary{}, fmt.Errorf("update nic_state_map mode: %w", err)
 	}
 
@@ -653,18 +677,18 @@ func (e *Engine) transitionToSetup(nic *nicState) error {
 		}
 	}
 
-	// 1. 先在内核置为建设模式（位图清零），立即放行流量。
-	if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: bpf.ModeSetup, MaskBitmap: 0}); err != nil {
+	// 1. 先在内核置为建设模式（双栈位图清零），立即放行流量。
+	if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: bpf.ModeSetup}); err != nil {
 		return fmt.Errorf("set setup mode in kernel: %w", err)
 	}
 	undo = append(undo, func() {
-		_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: oldBPFMode, MaskBitmap: nic.bitmap})
+		_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: oldBPFMode, MaskBitmap: nic.bitmap, Mask6Bitmap: nic.bitmap6})
 	})
 
 	// 2. 删除该网卡全部已编译内核规则条目并准备地址引用释放。
 	addrDec := make(map[addrKey]uint64)
 	for ck := range nic.compiledRefs {
-		ak := addrKey{netIP: ck.CIDR.NetIP, maskLen: ck.CIDR.MaskLen}
+		ak := cidrAddrKey(ck.CIDR)
 		aid, ok := e.addrs.lookupID(ak)
 		if !ok {
 			continue
@@ -686,7 +710,7 @@ func (e *Engine) transitionToSetup(nic *nicState) error {
 		addrDec[ak]++
 	}
 
-	// 3. 删除全局引用归零的 AddrID。
+	// 3. 删除全局引用归零的 AddrID（IPv4/IPv6 分表）。
 	type addrPatch struct {
 		key      addrKey
 		prev     addrEntry
@@ -700,14 +724,14 @@ func (e *Engine) transitionToSetup(nic *nicState) error {
 			continue
 		}
 		if ent.refCount <= dec {
-			if err := e.maps.DelAddrID(toBPFAddrKey(ak)); err != nil {
+			if err := delAddrID(e.maps, ak); err != nil {
 				rollback()
-				return fmt.Errorf("delete addr_id during setup transition: %w", err)
+				return fmt.Errorf("delete %s during setup transition: %w", addrMapName(ak), err)
 			}
-			akCopy := toBPFAddrKey(ak)
+			akCopy := ak
 			idCopy := ent.id
 			undo = append(undo, func() {
-				_ = e.maps.PutAddrID(akCopy, idCopy)
+				_ = putAddrID(e.maps, akCopy, idCopy)
 			})
 			patches = append(patches, addrPatch{key: ak, prev: ent, deleted: true})
 		} else {
@@ -721,6 +745,7 @@ func (e *Engine) transitionToSetup(nic *nicState) error {
 		if p.deleted {
 			delete(e.addrs.byKey, p.key)
 			delete(e.addrs.usedID, p.prev.id)
+			e.addrs.decFamily(p.key.family)
 		} else {
 			p.prev.refCount = p.newCount
 			e.addrs.byKey[p.key] = p.prev
@@ -729,6 +754,8 @@ func (e *Engine) transitionToSetup(nic *nicState) error {
 	nic.compiledRefs = make(map[model.CompiledKey]uint64)
 	nic.maskCounts = [33]uint64{}
 	nic.bitmap = 0
+	nic.mask6Counts = [129]uint64{}
+	nic.bitmap6 = [4]uint32{}
 	nic.mode = model.ModeSetup
 	e.stateMu.Unlock()
 
@@ -885,7 +912,7 @@ func (e *Engine) commitRawAndKernelLocked(nic *nicState, targetRaw map[uint64]mo
 }
 
 func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]model.Rule, targetMode model.NicMode) error {
-	newRefs, newMaskCounts, newBitmap, err := compileRulesMap(targetRaw)
+	newRefs, newMaskCounts, newBitmap, newMask6Counts, newBitmap6, err := compileRulesMap(targetRaw)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
@@ -903,18 +930,19 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		}
 	}
 
-	// 计算全局 AddrID 引用变更。
+	// 计算全局 AddrID 引用变更（IPv4/IPv6 共用 ID 池，分表计数）。
 	addrDelta := make(map[addrKey]int64)
 	for _, ck := range toAdd {
-		addrDelta[addrKey{netIP: ck.CIDR.NetIP, maskLen: ck.CIDR.MaskLen}]++
+		addrDelta[cidrAddrKey(ck.CIDR)]++
 	}
 	for _, ck := range toDel {
-		addrDelta[addrKey{netIP: ck.CIDR.NetIP, maskLen: ck.CIDR.MaskLen}]--
+		addrDelta[cidrAddrKey(ck.CIDR)]--
 	}
 
-	// 预先为所有新激活地址分配 ID 并核验峰值容量（新增先写后删策略确保零丢包切换）。
+	// 预先为所有新激活地址分配 ID 并分别核验 addr_id_map / addr6_id_map 峰值容量。
 	pendingAddrs := make(map[addrKey]uint32)
 	reservedIDs := make(map[uint32]struct{})
+	var needAddV4, needAddV6 uint64
 	for ak, delta := range addrDelta {
 		if delta <= 0 {
 			continue
@@ -922,18 +950,28 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		if _, exists := e.addrs.lookupID(ak); exists {
 			continue
 		}
-		// 在事务本地临时借用分配器，避免污染全局表直到最终提交。
 		id, err := e.allocUniqueID(reservedIDs)
 		if err != nil {
 			return err
 		}
 		reservedIDs[id] = struct{}{}
 		pendingAddrs[ak] = id
+		if ak.family == model.FamilyIPv6 {
+			needAddV6++
+		} else {
+			needAddV4++
+		}
 	}
 
-	if uint64(len(e.addrs.byKey))+uint64(len(pendingAddrs)) > uint64(e.cfg.AddrMapSize) {
+	curV4 := e.addrs.countByFamily(model.FamilyIPv4)
+	curV6 := e.addrs.countByFamily(model.FamilyIPv6)
+	if curV4+needAddV4 > uint64(e.cfg.AddrMapSize) {
 		return fmt.Errorf("%w: addr_id_map capacity (%d) exceeded (current=%d, need_add=%d)",
-			ErrResourceExhausted, e.cfg.AddrMapSize, len(e.addrs.byKey), len(pendingAddrs))
+			ErrResourceExhausted, e.cfg.AddrMapSize, curV4, needAddV4)
+	}
+	if curV6+needAddV6 > uint64(e.cfg.Addr6MapSize) {
+		return fmt.Errorf("%w: addr6_id_map capacity (%d) exceeded (current=%d, need_add=%d)",
+			ErrResourceExhausted, e.cfg.Addr6MapSize, curV6, needAddV6)
 	}
 	if e.compiledAll+uint64(len(toAdd)) > uint64(e.cfg.RuleMapSize) {
 		return fmt.Errorf("%w: rule_lpm_map capacity (%d) exceeded (current=%d, need_add=%d)",
@@ -965,23 +1003,23 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		return err
 	}
 	oldBitmap := nic.bitmap
+	oldBitmap6 := nic.bitmap6
 
-	// 步骤 1：先写入新增的地址 ID 到 addr_id_map。
+	// 步骤 1：先写入新增的地址 ID 到 addr_id_map / addr6_id_map。
 	for ak, id := range pendingAddrs {
-		bpfKey := toBPFAddrKey(ak)
-		if err := e.maps.PutAddrID(bpfKey, id); err != nil {
+		if err := putAddrID(e.maps, ak, id); err != nil {
 			rollback()
-			return fmt.Errorf("put addr_id_map: %w", err)
+			return fmt.Errorf("put %s: %w", addrMapName(ak), err)
 		}
-		kCopy := bpfKey
+		akCopy := ak
 		undo = append(undo, func() {
-			_ = e.maps.DelAddrID(kCopy)
+			_ = delAddrID(e.maps, akCopy)
 		})
 	}
 
-	// 步骤 2：写入新增规则前缀到 rule_lpm_map。
+	// 步骤 2：写入新增规则前缀到共享 rule_lpm_map。
 	for _, ck := range toAdd {
-		ak := addrKey{netIP: ck.CIDR.NetIP, maskLen: ck.CIDR.MaskLen}
+		ak := cidrAddrKey(ck.CIDR)
 		aid, ok := resolveAddrID(ak)
 		if !ok {
 			rollback()
@@ -1002,39 +1040,49 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		})
 	}
 
-	// 步骤 3：置位新增掩码位图或切换目标模式（保证旧规则摘除前新规则已就绪）。
+	// 步骤 3：置位双栈新增掩码位图或切换目标模式（保证旧规则摘除前新规则已就绪）。
 	unionBitmap := oldBitmap | newBitmap
+	unionBitmap6 := [4]uint32{
+		oldBitmap6[0] | newBitmap6[0],
+		oldBitmap6[1] | newBitmap6[1],
+		oldBitmap6[2] | newBitmap6[2],
+		oldBitmap6[3] | newBitmap6[3],
+	}
 	curKernelBitmap := oldBitmap
+	curKernelBitmap6 := oldBitmap6
 	curKernelMode := oldBPFMode
-	if unionBitmap != oldBitmap || targetBPFMode != oldBPFMode {
-		if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: targetBPFMode, MaskBitmap: unionBitmap}); err != nil {
+	if unionBitmap != oldBitmap || unionBitmap6 != oldBitmap6 || targetBPFMode != oldBPFMode {
+		if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: targetBPFMode, MaskBitmap: unionBitmap, Mask6Bitmap: unionBitmap6}); err != nil {
 			rollback()
 			return fmt.Errorf("update nic_state_map (enable new bits): %w", err)
 		}
 		prevMode := curKernelMode
 		prevBmp := curKernelBitmap
+		prevBmp6 := curKernelBitmap6
 		undo = append(undo, func() {
-			_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: prevMode, MaskBitmap: prevBmp})
+			_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: prevMode, MaskBitmap: prevBmp, Mask6Bitmap: prevBmp6})
 		})
 		curKernelMode = targetBPFMode
 		curKernelBitmap = unionBitmap
+		curKernelBitmap6 = unionBitmap6
 	}
 
 	// 步骤 4：若需清除不再使用的掩码 bit，先更新 nic_state_map 清除位图 bit，再删下游规则。
-	if newBitmap != curKernelBitmap {
-		if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: curKernelMode, MaskBitmap: newBitmap}); err != nil {
+	if newBitmap != curKernelBitmap || newBitmap6 != curKernelBitmap6 {
+		if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: curKernelMode, MaskBitmap: newBitmap, Mask6Bitmap: newBitmap6}); err != nil {
 			rollback()
 			return fmt.Errorf("update nic_state_map (clear old bits): %w", err)
 		}
 		prevMode := curKernelMode
 		prevBmp := curKernelBitmap
+		prevBmp6 := curKernelBitmap6
 		undo = append(undo, func() {
-			_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: prevMode, MaskBitmap: prevBmp})
+			_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: prevMode, MaskBitmap: prevBmp, Mask6Bitmap: prevBmp6})
 		})
 	}
 
 	for _, ck := range toDel {
-		ak := addrKey{netIP: ck.CIDR.NetIP, maskLen: ck.CIDR.MaskLen}
+		ak := cidrAddrKey(ck.CIDR)
 		aid, ok := e.addrs.lookupID(ak)
 		if !ok {
 			continue
@@ -1055,7 +1103,7 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		})
 	}
 
-	// 步骤 5：最后摘除全局引用计数归零的 AddrID。
+	// 步骤 5：最后摘除全局引用计数归零的 AddrID（IPv4/IPv6 分表）。
 	type addrMutation struct {
 		key       addrKey
 		newEntry  addrEntry
@@ -1081,15 +1129,14 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		}
 		newCount := int64(ent.refCount) + delta
 		if newCount <= 0 {
-			bpfKey := toBPFAddrKey(ak)
-			if err := e.maps.DelAddrID(bpfKey); err != nil {
+			if err := delAddrID(e.maps, ak); err != nil {
 				rollback()
-				return fmt.Errorf("delete obsolete addr_id_map: %w", err)
+				return fmt.Errorf("delete obsolete %s: %w", addrMapName(ak), err)
 			}
-			kCopy := bpfKey
+			akCopy := ak
 			idCopy := ent.id
 			undo = append(undo, func() {
-				_ = e.maps.PutAddrID(kCopy, idCopy)
+				_ = putAddrID(e.maps, akCopy, idCopy)
 			})
 			addrMutations = append(addrMutations, addrMutation{
 				key:       ak,
@@ -1112,10 +1159,12 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		if m.isDeleted {
 			delete(e.addrs.byKey, m.key)
 			delete(e.addrs.usedID, m.newEntry.id)
+			e.addrs.decFamily(m.key.family)
 		} else {
 			e.addrs.byKey[m.key] = m.newEntry
 			if m.isNew {
 				e.addrs.usedID[m.newEntry.id] = struct{}{}
+				e.addrs.incFamily(m.key.family)
 			}
 		}
 	}
@@ -1124,6 +1173,8 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 	nic.compiledRefs = newRefs
 	nic.maskCounts = newMaskCounts
 	nic.bitmap = newBitmap
+	nic.mask6Counts = newMask6Counts
+	nic.bitmap6 = newBitmap6
 	nic.mode = targetMode
 	nic.blacklistCount = bl
 	nic.whitelistCount = wl
@@ -1156,7 +1207,7 @@ func countRawByList(raw map[uint64]model.Rule) (bl, wl uint64) {
 	return bl, wl
 }
 
-// GetStatus 返回守护进程健康态、已挂载网卡概要及 4 张核心 Map 当前占用。
+// GetStatus 返回守护进程健康态、已挂载网卡概要及 6 张核心数据 Map 当前占用。
 func (e *Engine) GetStatus(ctx context.Context) (DaemonStatus, error) {
 	e.stateMu.RLock()
 	ready := e.ready && !e.closed
@@ -1164,9 +1215,11 @@ func (e *Engine) GetStatus(ctx context.Context) (DaemonStatus, error) {
 	for _, n := range e.nics {
 		nics = append(nics, n.summary())
 	}
-	addrUsed := uint64(len(e.addrs.byKey))
+	addrUsed := e.addrs.countByFamily(model.FamilyIPv4)
+	addr6Used := e.addrs.countByFamily(model.FamilyIPv6)
 	ruleUsed := e.compiledAll
 	ctUsed := e.lastCTCount
+	ct6Used := e.lastCT6Count
 	e.stateMu.RUnlock()
 
 	sort.Slice(nics, func(i, j int) bool {
@@ -1181,7 +1234,9 @@ func (e *Engine) GetStatus(ctx context.Context) (DaemonStatus, error) {
 		MapUsages: []MapUsageInfo{
 			{Name: "nic_state_map", Used: uint64(len(nics)), Capacity: uint64(e.cfg.NicMapSize)},
 			{Name: "conntrack_map", Used: ctUsed, Capacity: uint64(e.cfg.CTMapSize)},
+			{Name: "conntrack6_map", Used: ct6Used, Capacity: uint64(e.cfg.CT6MapSize)},
 			{Name: "addr_id_map", Used: addrUsed, Capacity: uint64(e.cfg.AddrMapSize)},
+			{Name: "addr6_id_map", Used: addr6Used, Capacity: uint64(e.cfg.Addr6MapSize)},
 			{Name: "rule_lpm_map", Used: ruleUsed, Capacity: uint64(e.cfg.RuleMapSize)},
 		},
 	}, nil
@@ -1249,9 +1304,10 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 			return true
 		}
 		snap.NicStates = append(snap.NicStates, KernelNicState{
-			Ifindex:    ifindex,
-			Mode:       mode,
-			MaskBitmap: val.MaskBitmap,
+			Ifindex:     ifindex,
+			Mode:        mode,
+			MaskBitmap:  val.MaskBitmap,
+			Mask6Bitmap: val.Mask6Bitmap,
 		})
 		return true
 	}); err != nil {
@@ -1300,20 +1356,33 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 		return KernelDebugSnapshot{}, fmt.Errorf("iterate rule_lpm_map: %w", err)
 	}
 
-	// 与写入“先 addr_id 再 rule_lpm”及删除“先 rule_lpm 再 addr_id”顺序对齐，先读规则再读地址表。
+	// 与写入“先 addr_id 再 rule_lpm”及删除“先 rule_lpm 再 addr_id”顺序对齐，先读规则再读双栈地址表。
 	type addrRev struct {
+		family  model.IpFamily
 		hostIP  uint32
+		ip6     [16]byte
 		masklen uint32
 	}
 	addrByID := make(map[uint32]addrRev)
 	if err := e.maps.IterAddrIDs(func(key bpf.AddrIdKey, addrID uint32) bool {
 		addrByID[addrID] = addrRev{
+			family:  model.FamilyIPv4,
 			hostIP:  model.NetU32ToHostU32(key.Ip),
 			masklen: uint32(key.Masklen),
 		}
 		return true
 	}); err != nil {
 		return KernelDebugSnapshot{}, fmt.Errorf("iterate addr_id_map: %w", err)
+	}
+	if err := e.maps.IterAddr6IDs(func(key bpf.Addr6IdKey, addrID uint32) bool {
+		addrByID[addrID] = addrRev{
+			family:  model.FamilyIPv6,
+			ip6:     key.Ip,
+			masklen: uint32(key.Masklen),
+		}
+		return true
+	}); err != nil {
+		return KernelDebugSnapshot{}, fmt.Errorf("iterate addr6_id_map: %w", err)
 	}
 
 	for _, item := range rawRules {
@@ -1328,7 +1397,9 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 			Direction:   item.dir,
 			Protocol:    item.proto,
 			AddrID:      item.key.AddrId,
+			Family:      rev.family,
 			PeerIP:      rev.hostIP,
+			PeerIPv6:    rev.ip6,
 			IPMasklen:   rev.masklen,
 			DstPort:     uint32(model.Ntohs(item.key.DstPort)),
 			PortMasklen: item.portMask,
@@ -1350,10 +1421,17 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 		if a.Direction != b.Direction {
 			return a.Direction < b.Direction
 		}
+		if a.Family != b.Family {
+			return a.Family < b.Family
+		}
 		if a.IPMasklen != b.IPMasklen {
 			return a.IPMasklen > b.IPMasklen
 		}
-		if a.PeerIP != b.PeerIP {
+		if a.Family == model.FamilyIPv6 {
+			if cmp := bytes.Compare(a.PeerIPv6[:], b.PeerIPv6[:]); cmp != 0 {
+				return cmp < 0
+			}
+		} else if a.PeerIP != b.PeerIP {
 			return a.PeerIP < b.PeerIP
 		}
 		if a.Protocol != b.Protocol {
@@ -1365,11 +1443,20 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 	return snap, nil
 }
 
-// DebugListConntrack 直读内核 conntrack_map 归一化连接条目。
-// 当 limit > 0 时最多收集 limit+1 条即停扫，以便调用方探测是否截断并避免 52 万级全量扫描。
-func (e *Engine) DebugListConntrack(ifindexFilter uint32, protoFilter uint8, limit uint32) ([]ConntrackEntry, error) {
+// DebugListConntrack 直读内核 conntrack_map / conntrack6_map 归一化连接条目。
+// familyFilter 为 0 时先扫 conntrack_map，未满 limit+1 再扫 conntrack6_map；
+// 当 limit > 0 时最多收集 limit+1 条即停扫，以便调用方探测是否截断并避免大容量表全量扫描。
+func (e *Engine) DebugListConntrack(
+	ifindexFilter uint32,
+	protoFilter uint8,
+	familyFilter model.IpFamily,
+	limit uint32,
+) ([]ConntrackEntry, error) {
 	if err := e.ensureReadyLocked(); err != nil {
 		return nil, err
+	}
+	if familyFilter != 0 && !familyFilter.Valid() {
+		return nil, fmt.Errorf("%w: invalid ip family %d", ErrInvalidArgument, familyFilter)
 	}
 	if ifindexFilter != 0 {
 		e.stateMu.RLock()
@@ -1386,79 +1473,136 @@ func (e *Engine) DebugListConntrack(ifindexFilter uint32, protoFilter uint8, lim
 		stopAfter = uint64(limit) + 1
 	}
 
-	var out []ConntrackEntry
-	if err := e.maps.IterConntrack(func(key bpf.ConntrackKey, val bpf.ConntrackVal) bool {
-		if ifindexFilter != 0 && key.Ifindex != ifindexFilter {
-			return true
-		}
-		if protoFilter != 0 && key.Proto != protoFilter {
-			return true
-		}
-
+	calcTimers := func(proto uint8, flags uint32, lastSeenNs uint64) (idleMs, ttlMs int64) {
 		var idleNs uint64
-		if nowNs > 0 && nowNs > val.LastSeenNs {
-			idleNs = nowNs - val.LastSeenNs
+		if nowNs > 0 && nowNs > lastSeenNs {
+			idleNs = nowNs - lastSeenNs
 		}
-		timeoutNs := uint64(e.conntrackTimeoutFor(key.Proto, val.Flags).Nanoseconds())
-		var ttlMs int64
+		timeoutNs := uint64(e.conntrackTimeoutFor(proto, flags).Nanoseconds())
 		if idleNs < timeoutNs {
 			ttlMs = int64((timeoutNs - idleNs) / 1e6)
 		}
+		return int64(idleNs / 1e6), ttlMs
+	}
 
-		out = append(out, ConntrackEntry{
-			Ifindex:    key.Ifindex,
-			IPA:        model.NetU32ToHostU32(key.IpA),
-			IPB:        model.NetU32ToHostU32(key.IpB),
-			PortA:      model.Ntohs(key.PortA),
-			PortB:      model.Ntohs(key.PortB),
-			Protocol:   model.Protocol(key.Proto),
-			LastSeenNs: val.LastSeenNs,
-			Flags:      val.Flags,
-			IdleMs:     int64(idleNs / 1e6),
-			TTLMs:      ttlMs,
-		})
-		if stopAfter > 0 && uint64(len(out)) >= stopAfter {
-			return false
+	var out []ConntrackEntry
+	if familyFilter == 0 || familyFilter == model.FamilyIPv4 {
+		if err := e.maps.IterConntrack(func(key bpf.ConntrackKey, val bpf.ConntrackVal) bool {
+			if ifindexFilter != 0 && key.Ifindex != ifindexFilter {
+				return true
+			}
+			if protoFilter != 0 && key.Proto != protoFilter {
+				return true
+			}
+			idleMs, ttlMs := calcTimers(key.Proto, val.Flags, val.LastSeenNs)
+			out = append(out, ConntrackEntry{
+				Ifindex:    key.Ifindex,
+				Family:     model.FamilyIPv4,
+				IPA:        model.NetU32ToHostU32(key.IpA),
+				IPB:        model.NetU32ToHostU32(key.IpB),
+				PortA:      model.Ntohs(key.PortA),
+				PortB:      model.Ntohs(key.PortB),
+				Protocol:   model.Protocol(key.Proto),
+				LastSeenNs: val.LastSeenNs,
+				Flags:      val.Flags,
+				IdleMs:     idleMs,
+				TTLMs:      ttlMs,
+			})
+			if stopAfter > 0 && uint64(len(out)) >= stopAfter {
+				return false
+			}
+			return true
+		}); err != nil {
+			return nil, fmt.Errorf("iterate conntrack_map: %w", err)
 		}
-		return true
-	}); err != nil {
-		return nil, fmt.Errorf("iterate conntrack_map: %w", err)
+	}
+
+	if (familyFilter == 0 || familyFilter == model.FamilyIPv6) && (stopAfter == 0 || uint64(len(out)) < stopAfter) {
+		if err := e.maps.IterConntrack6(func(key bpf.Conntrack6Key, val bpf.ConntrackVal) bool {
+			if ifindexFilter != 0 && key.Ifindex != ifindexFilter {
+				return true
+			}
+			if protoFilter != 0 && key.Proto != protoFilter {
+				return true
+			}
+			idleMs, ttlMs := calcTimers(key.Proto, val.Flags, val.LastSeenNs)
+			out = append(out, ConntrackEntry{
+				Ifindex:    key.Ifindex,
+				Family:     model.FamilyIPv6,
+				IPAv6:      key.IpA,
+				IPBv6:      key.IpB,
+				PortA:      model.Ntohs(key.PortA),
+				PortB:      model.Ntohs(key.PortB),
+				Protocol:   model.Protocol(key.Proto),
+				LastSeenNs: val.LastSeenNs,
+				Flags:      val.Flags,
+				IdleMs:     idleMs,
+				TTLMs:      ttlMs,
+			})
+			if stopAfter > 0 && uint64(len(out)) >= stopAfter {
+				return false
+			}
+			return true
+		}); err != nil {
+			return nil, fmt.Errorf("iterate conntrack6_map: %w", err)
+		}
 	}
 	return out, nil
 }
 
-// GCConntrackOnce 执行一轮连接状态表过期清理并返回删除数与清理前总数。
+// GCConntrackOnce 执行一轮双栈连接状态表过期清理并返回删除数与清理前总数。
 func (e *Engine) GCConntrackOnce() (deleted int, total int, err error) {
 	nowNs := e.nowMonotonic()
 	if nowNs == 0 {
 		return 0, 0, nil
 	}
 
-	var expired []bpf.ConntrackKey
+	var expired4 []bpf.ConntrackKey
+	var total4, del4 int
 	if err := e.maps.IterConntrack(func(key bpf.ConntrackKey, val bpf.ConntrackVal) bool {
-		total++
+		total4++
 		timeout := e.conntrackTimeoutFor(key.Proto, val.Flags)
 		if nowNs > val.LastSeenNs && (nowNs-val.LastSeenNs) > uint64(timeout.Nanoseconds()) {
-			expired = append(expired, key)
+			expired4 = append(expired4, key)
 		}
 		return true
 	}); err != nil {
-		return 0, total, fmt.Errorf("iterate conntrack_map: %w", err)
+		return 0, total4, fmt.Errorf("iterate conntrack_map: %w", err)
+	}
+	for _, k := range expired4 {
+		if delErr := e.maps.DelConntrack(k); delErr == nil {
+			del4++
+		}
 	}
 
-	for _, k := range expired {
-		if delErr := e.maps.DelConntrack(k); delErr == nil {
-			deleted++
+	var expired6 []bpf.Conntrack6Key
+	var total6, del6 int
+	if err := e.maps.IterConntrack6(func(key bpf.Conntrack6Key, val bpf.ConntrackVal) bool {
+		total6++
+		timeout := e.conntrackTimeoutFor(key.Proto, val.Flags)
+		if nowNs > val.LastSeenNs && (nowNs-val.LastSeenNs) > uint64(timeout.Nanoseconds()) {
+			expired6 = append(expired6, key)
+		}
+		return true
+	}); err != nil {
+		return del4, total4 + total6, fmt.Errorf("iterate conntrack6_map: %w", err)
+	}
+	for _, k := range expired6 {
+		if delErr := e.maps.DelConntrack6(k); delErr == nil {
+			del6++
 		}
 	}
 
 	e.stateMu.Lock()
-	if total >= deleted {
-		e.lastCTCount = uint64(total - deleted)
+	if total4 >= del4 {
+		e.lastCTCount = uint64(total4 - del4)
+	}
+	if total6 >= del6 {
+		e.lastCT6Count = uint64(total6 - del6)
 	}
 	e.stateMu.Unlock()
 
-	return deleted, total, nil
+	return del4 + del6, total4 + total6, nil
 }
 
 func (e *Engine) conntrackTimeoutFor(ipProto uint8, flags uint32) time.Duration {
@@ -1470,7 +1614,7 @@ func (e *Engine) conntrackTimeoutFor(ipProto uint8, flags uint32) time.Duration 
 		return e.cfg.TCPTimeout
 	case 17: // UDP
 		return e.cfg.UDPTimeout
-	default: // ICMP
+	default: // 其他无端口协议（ICMP/ICMPv6 已跳过连接表）
 		return e.cfg.ICMPTimeout
 	}
 }
@@ -1566,11 +1710,11 @@ func (e *Engine) runPerfReader(ctx context.Context) {
 }
 
 func decodeBlockLogSample(raw []byte) (BlockLog, bool) {
-	if len(raw) < 32 {
+	if len(raw) < 56 {
 		return BlockLog{}, false
 	}
 	var kev bpf.BlockLogEvent
-	if err := binary.Read(bytes.NewReader(raw[:32]), binary.NativeEndian, &kev); err != nil {
+	if err := binary.Read(bytes.NewReader(raw[:56]), binary.NativeEndian, &kev); err != nil {
 		return BlockLog{}, false
 	}
 	dir, err := model.DirectionFromBPF(kev.Direction)
@@ -1582,19 +1726,30 @@ func decodeBlockLogSample(raw []byte) (BlockLog, bool) {
 		return BlockLog{}, false
 	}
 	reason := model.BlockReasonFromBPF(kev.Reason)
-	return BlockLog{
+	fam := model.FamilyIPv4
+	if kev.Family == bpf.FamilyIPv6 {
+		fam = model.FamilyIPv6
+	}
+	ev := BlockLog{
 		TimestampNs: kev.TimestampNs,
 		Ifindex:     kev.Ifindex,
 		Direction:   dir,
 		Mode:        mode,
 		Reason:      reason,
-		// 直接透传内核 IANA IPv4 协议号（0 表示 IP 头尚未解析出的早期畸形包）。
+		// 直接透传内核 IANA 协议号（IPv6 分片头填 44；0 表示未解析出 L4 协议的早期畸形包）。
 		Protocol: model.Protocol(kev.Proto),
-		SrcIP:    model.NetU32ToHostU32(kev.SrcIP),
-		DstIP:    model.NetU32ToHostU32(kev.DstIP),
+		Family:   fam,
 		SrcPort:  model.Ntohs(kev.SrcPort),
 		DstPort:  model.Ntohs(kev.DstPort),
-	}, true
+	}
+	if fam == model.FamilyIPv6 {
+		ev.SrcIPv6 = kev.SrcIP
+		ev.DstIPv6 = kev.DstIP
+	} else {
+		ev.SrcIP = binary.BigEndian.Uint32(kev.SrcIP[:4])
+		ev.DstIP = binary.BigEndian.Uint32(kev.DstIP[:4])
+	}
+	return ev, true
 }
 
 func (e *Engine) runLinkDeleteWatcher(ctx context.Context) {

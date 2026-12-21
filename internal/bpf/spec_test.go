@@ -31,9 +31,11 @@ func TestEmbeddedSpecAndStructLayouts(t *testing.T) {
 		valSize uint32
 		maxEnt  uint32
 	}{
-		{"nic_state_map", specs.NicStateMap, ebpf.Hash, 4, 8, DefaultNicMapSize},
+		{"nic_state_map", specs.NicStateMap, ebpf.Hash, 4, 24, DefaultNicMapSize},
 		{"conntrack_map", specs.ConntrackMap, ebpf.LRUHash, 20, 16, DefaultCTMapSize},
+		{"conntrack6_map", specs.Conntrack6Map, ebpf.LRUHash, 44, 16, DefaultCT6MapSize},
 		{"addr_id_map", specs.AddrIdMap, ebpf.Hash, 8, 4, DefaultAddrMapSize},
+		{"addr6_id_map", specs.Addr6IdMap, ebpf.Hash, 20, 4, DefaultAddr6MapSize},
 		{"rule_lpm_map", specs.RuleLpmMap, ebpf.LPMTrie, 16, 8, DefaultRuleMapSize},
 		{"block_log_events", specs.BlockLogEvents, ebpf.PerfEventArray, 4, 4, 0},
 	}
@@ -53,11 +55,14 @@ func TestEmbeddedSpecAndStructLayouts(t *testing.T) {
 		}
 	}
 
-	if unsafe.Sizeof(NicStateVal{}) != 8 {
-		t.Fatalf("NicStateVal size = %d, want 8", unsafe.Sizeof(NicStateVal{}))
+	if unsafe.Sizeof(NicStateVal{}) != 24 {
+		t.Fatalf("NicStateVal size = %d, want 24", unsafe.Sizeof(NicStateVal{}))
 	}
 	if unsafe.Sizeof(ConntrackKey{}) != 20 {
 		t.Fatalf("ConntrackKey size = %d, want 20", unsafe.Sizeof(ConntrackKey{}))
+	}
+	if unsafe.Sizeof(Conntrack6Key{}) != 44 {
+		t.Fatalf("Conntrack6Key size = %d, want 44", unsafe.Sizeof(Conntrack6Key{}))
 	}
 	if unsafe.Sizeof(ConntrackVal{}) != 16 {
 		t.Fatalf("ConntrackVal size = %d, want 16", unsafe.Sizeof(ConntrackVal{}))
@@ -65,29 +70,33 @@ func TestEmbeddedSpecAndStructLayouts(t *testing.T) {
 	if unsafe.Sizeof(AddrIdKey{}) != 8 {
 		t.Fatalf("AddrIdKey size = %d, want 8", unsafe.Sizeof(AddrIdKey{}))
 	}
+	if unsafe.Sizeof(Addr6IdKey{}) != 20 {
+		t.Fatalf("Addr6IdKey size = %d, want 20", unsafe.Sizeof(Addr6IdKey{}))
+	}
 	if unsafe.Sizeof(RuleLpmKey{}) != 16 {
 		t.Fatalf("RuleLpmKey size = %d, want 16", unsafe.Sizeof(RuleLpmKey{}))
 	}
 	if unsafe.Sizeof(RuleLpmVal{}) != 8 {
 		t.Fatalf("RuleLpmVal size = %d, want 8", unsafe.Sizeof(RuleLpmVal{}))
 	}
-	if unsafe.Sizeof(BlockLogEvent{}) != 32 {
-		t.Fatalf("BlockLogEvent size = %d, want 32", unsafe.Sizeof(BlockLogEvent{}))
+	if unsafe.Sizeof(BlockLogEvent{}) != 56 {
+		t.Fatalf("BlockLogEvent size = %d, want 56", unsafe.Sizeof(BlockLogEvent{}))
 	}
 
-	// 验证 BlockLogEvent 字段精确偏移与 C struct block_log_event 一致。
+	// 验证 BlockLogEvent 字段精确偏移与 C struct block_log_event (56B) 一致。
 	var ev BlockLogEvent
 	if unsafe.Offsetof(ev.TimestampNs) != 0 ||
 		unsafe.Offsetof(ev.Ifindex) != 8 ||
-		unsafe.Offsetof(ev.SrcIP) != 12 ||
-		unsafe.Offsetof(ev.DstIP) != 16 ||
-		unsafe.Offsetof(ev.SrcPort) != 20 ||
-		unsafe.Offsetof(ev.DstPort) != 22 ||
-		unsafe.Offsetof(ev.Proto) != 24 ||
-		unsafe.Offsetof(ev.Direction) != 25 ||
-		unsafe.Offsetof(ev.Mode) != 26 ||
-		unsafe.Offsetof(ev.Reason) != 27 ||
-		unsafe.Offsetof(ev.Pad) != 28 {
+		unsafe.Offsetof(ev.SrcPort) != 12 ||
+		unsafe.Offsetof(ev.DstPort) != 14 ||
+		unsafe.Offsetof(ev.SrcIP) != 16 ||
+		unsafe.Offsetof(ev.DstIP) != 32 ||
+		unsafe.Offsetof(ev.Proto) != 48 ||
+		unsafe.Offsetof(ev.Direction) != 49 ||
+		unsafe.Offsetof(ev.Mode) != 50 ||
+		unsafe.Offsetof(ev.Reason) != 51 ||
+		unsafe.Offsetof(ev.Family) != 52 ||
+		unsafe.Offsetof(ev.Pad) != 53 {
 		t.Fatal("BlockLogEvent field offsets mismatch C struct block_log_event")
 	}
 
@@ -95,8 +104,10 @@ func TestEmbeddedSpecAndStructLayouts(t *testing.T) {
 	if err := applyOptions(spec, Options{
 		NicMapSize:     64,
 		CTMapSize:      1024,
+		CT6MapSize:     512,
 		AddrMapSize:    2048,
-		RuleMapSize:    4096,
+		Addr6MapSize:   4096,
+		RuleMapSize:    8192,
 		TCPTimeout:     120 * time.Second,
 		DropExcessVlan: true,
 	}); err != nil {
@@ -106,7 +117,8 @@ func TestEmbeddedSpecAndStructLayouts(t *testing.T) {
 		t.Fatalf("spec.Assign after applyOptions failed: %v", err)
 	}
 	if specs.NicStateMap.MaxEntries != 64 || specs.ConntrackMap.MaxEntries != 1024 ||
-		specs.AddrIdMap.MaxEntries != 2048 || specs.RuleLpmMap.MaxEntries != 4096 {
+		specs.Conntrack6Map.MaxEntries != 512 || specs.AddrIdMap.MaxEntries != 2048 ||
+		specs.Addr6IdMap.MaxEntries != 4096 || specs.RuleLpmMap.MaxEntries != 8192 {
 		t.Fatal("map max_entries overrides did not take effect")
 	}
 	var tcpNs uint64

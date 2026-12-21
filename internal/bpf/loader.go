@@ -9,10 +9,12 @@ import (
 
 // 默认 Map 容量与 .rodata 连接超时基线。
 const (
-	DefaultNicMapSize  uint32 = 256
-	DefaultCTMapSize   uint32 = 524288
-	DefaultAddrMapSize uint32 = 1048576
-	DefaultRuleMapSize uint32 = 4194304
+	DefaultNicMapSize   uint32 = 256
+	DefaultCTMapSize    uint32 = 524288
+	DefaultCT6MapSize   uint32 = 262144
+	DefaultAddrMapSize  uint32 = 1048576
+	DefaultAddr6MapSize uint32 = 1048576
+	DefaultRuleMapSize  uint32 = 4194304
 
 	DefaultTCPTimeout      = 1800 * time.Second
 	DefaultTCPCloseTimeout = 10 * time.Second
@@ -23,10 +25,12 @@ const (
 // Options 定义加载共享 eBPF 对象时可覆写的 Map 容量上限与连接超时常量。
 // 未设置的零值字段自动沿用设计基线默认值。
 type Options struct {
-	NicMapSize  uint32
-	CTMapSize   uint32
-	AddrMapSize uint32
-	RuleMapSize uint32
+	NicMapSize   uint32
+	CTMapSize    uint32
+	CT6MapSize   uint32
+	AddrMapSize  uint32
+	Addr6MapSize uint32
+	RuleMapSize  uint32
 
 	TCPTimeout      time.Duration
 	TCPCloseTimeout time.Duration
@@ -37,7 +41,7 @@ type Options struct {
 	DropExcessVlan bool
 }
 
-// Objects 封装已加载到内核的共享 eBPF 程序与 5 张核心 Map。
+// Objects 封装已加载到内核的共享 eBPF 程序与 7 张 BPF Map（6 张核心数据 Map + 1 张 Perf 事件表）。
 type Objects struct {
 	inner firewallObjects
 
@@ -45,7 +49,9 @@ type Objects struct {
 	EgressProg     *ebpf.Program
 	NicStateMap    *ebpf.Map
 	ConntrackMap   *ebpf.Map
+	Conntrack6Map  *ebpf.Map
 	AddrIdMap      *ebpf.Map
+	Addr6IdMap     *ebpf.Map
 	RuleLpmMap     *ebpf.Map
 	BlockLogEvents *ebpf.Map
 }
@@ -78,7 +84,9 @@ func Load(opts Options) (*Objects, error) {
 	objs.EgressProg = objs.inner.TcFwEgress
 	objs.NicStateMap = objs.inner.NicStateMap
 	objs.ConntrackMap = objs.inner.ConntrackMap
+	objs.Conntrack6Map = objs.inner.Conntrack6Map
 	objs.AddrIdMap = objs.inner.AddrIdMap
+	objs.Addr6IdMap = objs.inner.Addr6IdMap
 	objs.RuleLpmMap = objs.inner.RuleLpmMap
 	objs.BlockLogEvents = objs.inner.BlockLogEvents
 	return &objs, nil
@@ -96,8 +104,14 @@ func applyOptions(spec *ebpf.CollectionSpec, opts Options) error {
 	if opts.CTMapSize > 0 {
 		specs.ConntrackMap.MaxEntries = opts.CTMapSize
 	}
+	if opts.CT6MapSize > 0 {
+		specs.Conntrack6Map.MaxEntries = opts.CT6MapSize
+	}
 	if opts.AddrMapSize > 0 {
 		specs.AddrIdMap.MaxEntries = opts.AddrMapSize
+	}
+	if opts.Addr6MapSize > 0 {
+		specs.Addr6IdMap.MaxEntries = opts.Addr6MapSize
 	}
 	if opts.RuleMapSize > 0 {
 		specs.RuleLpmMap.MaxEntries = opts.RuleMapSize

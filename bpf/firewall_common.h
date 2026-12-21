@@ -5,11 +5,39 @@
 #include <linux/types.h>
 
 #define ETH_P_8021AD_CUSTOM  0x88A8
+#define ETH_P_IPV6_UAPI      0x86DD
 #define IP_MF_OFFSET_MASK    0x3FFF
 #define MAX_HDR_PULL_LEN     128U
+#define MAX_IPV6_EXT_HDRS    6U
 
-#define IPPROTO_DCCP_UAPI    33
-#define IPPROTO_UDPLITE_UAPI 136
+#define IPPROTO_HOPOPTS_UAPI  0
+#define IPPROTO_DCCP_UAPI     33
+#define IPPROTO_ROUTING_UAPI  43
+#define IPPROTO_FRAGMENT_UAPI 44
+#define IPPROTO_ESP_UAPI      50
+#define IPPROTO_AH_UAPI       51
+#define IPPROTO_ICMPV6_UAPI   58
+#define IPPROTO_NONE_UAPI     59
+#define IPPROTO_DSTOPTS_UAPI  60
+#define IPPROTO_MH_UAPI       135
+#define IPPROTO_UDPLITE_UAPI  136
+#define IPPROTO_HIP_UAPI      139
+#define IPPROTO_SHIM6_UAPI    140
+#define IPPROTO_EXP1_UAPI     253
+#define IPPROTO_EXP2_UAPI     254
+
+#define FAMILY_IPV4 4
+#define FAMILY_IPV6 6
+
+/* 精简 IPv6 固定头（40B，零宿主机头文件依赖） */
+struct ipv6hdr_uapi {
+	__u8   ver_tc_fl[4];
+	__be16 payload_len;
+	__u8   nexthdr;
+	__u8   hop_limit;
+	__u8   saddr[16];
+	__u8   daddr[16];
+};
 
 /* SCTP/DCCP/UDPLite 公共前 4 字节均为大端源/目的端口 */
 struct l4_ports_hdr {
@@ -47,11 +75,12 @@ struct vlan_hdr_uapi {
 	__be16 h_vlan_encapsulated_proto;
 };
 
-/* 1. nic_state_map Value (8B) */
+/* 1. nic_state_map Value (24B: V1 8B + IPv6 128 位掩码位图 16B) */
 struct nic_state_val {
 	__u8  mode;
 	__u8  pad[3];
 	__u32 mask_bitmap;
+	__u32 mask6_bitmap[4];
 };
 
 /* 2. conntrack_map Key (20B) & Value (16B) */
@@ -71,14 +100,32 @@ struct conntrack_val {
 	__u32 pad;
 };
 
-/* 3. addr_id_map Key (8B) */
+/* 3. conntrack6_map Key (44B)，复用 conntrack_val (16B) */
+struct conntrack6_key {
+	__u32 ifindex;
+	__u8  ip_a[16];
+	__u8  ip_b[16];
+	__u16 port_a;
+	__u16 port_b;
+	__u8  proto;
+	__u8  pad[3];
+};
+
+/* 4. addr_id_map Key (8B) */
 struct addr_id_key {
 	__u32 ip;
 	__u8  masklen;
 	__u8  pad[3];
 };
 
-/* 4. rule_lpm_map Key (16B) & Value (8B) */
+/* 5. addr6_id_map Key (20B) */
+struct addr6_id_key {
+	__u8 ip[16];
+	__u8 masklen;
+	__u8 pad[3];
+};
+
+/* 6. rule_lpm_map Key (16B) & Value (8B) — IPv4/IPv6 复用 */
 struct rule_lpm_key {
 	__u32  prefixlen;
 	__u32  ifindex;
@@ -92,28 +139,32 @@ struct rule_lpm_val {
 	__u64 hit_count;
 };
 
-/* 5. block_log_events Perf 事件 (32B，不含业务 Rule ID) */
+/* 7. block_log_events 双栈统一 Perf 事件 (56B，不含业务 Rule ID) */
 struct block_log_event {
 	__u64  timestamp_ns;
 	__u32  ifindex;
-	__u32  src_ip;
-	__u32  dst_ip;
 	__be16 src_port;
 	__be16 dst_port;
+	__u8   src_ip[16];
+	__u8   dst_ip[16];
 	__u8   proto;
 	__u8   direction;
 	__u8   mode;
 	__u8   reason;
-	__u32  pad;
+	__u8   family;
+	__u8   pad[3];
 };
 
 /* 编译期锁定内核/用户态共享结构体精确字节尺寸（零隐式填充空洞） */
-_Static_assert(sizeof(struct nic_state_val) == 8, "nic_state_val size mismatch");
+_Static_assert(sizeof(struct ipv6hdr_uapi) == 40, "ipv6hdr_uapi size mismatch");
+_Static_assert(sizeof(struct nic_state_val) == 24, "nic_state_val size mismatch");
 _Static_assert(sizeof(struct conntrack_key) == 20, "conntrack_key size mismatch");
+_Static_assert(sizeof(struct conntrack6_key) == 44, "conntrack6_key size mismatch");
 _Static_assert(sizeof(struct conntrack_val) == 16, "conntrack_val size mismatch");
 _Static_assert(sizeof(struct addr_id_key) == 8, "addr_id_key size mismatch");
+_Static_assert(sizeof(struct addr6_id_key) == 20, "addr6_id_key size mismatch");
 _Static_assert(sizeof(struct rule_lpm_key) == 16, "rule_lpm_key size mismatch");
 _Static_assert(sizeof(struct rule_lpm_val) == 8, "rule_lpm_val size mismatch");
-_Static_assert(sizeof(struct block_log_event) == 32, "block_log_event size mismatch");
+_Static_assert(sizeof(struct block_log_event) == 56, "block_log_event size mismatch");
 
 #endif /* __EBPF_FIREWALL_COMMON_H__ */

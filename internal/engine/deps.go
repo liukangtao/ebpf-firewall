@@ -6,7 +6,7 @@ import (
 	"ebpf-firewall/internal/bpf"
 )
 
-// MapStore 抽象内核 5 张 BPF Map 读写操作，便于实机加载与故障注入单测。
+// MapStore 抽象内核 7 张 BPF Map（6 张核心数据 Map + 1 张 Perf 事件表，不含后者直接通过 PerfEventSource 读取）的读写操作，便于实机加载与故障注入单测。
 type MapStore interface {
 	PutNicState(ifindex uint32, val bpf.NicStateVal) error
 	DelNicState(ifindex uint32) error
@@ -16,6 +16,10 @@ type MapStore interface {
 	DelAddrID(key bpf.AddrIdKey) error
 	IterAddrIDs(fn func(key bpf.AddrIdKey, addrID uint32) bool) error
 
+	PutAddr6ID(key bpf.Addr6IdKey, addrID uint32) error
+	DelAddr6ID(key bpf.Addr6IdKey) error
+	IterAddr6IDs(fn func(key bpf.Addr6IdKey, addrID uint32) bool) error
+
 	PutRule(key bpf.RuleLpmKey, val bpf.RuleLpmVal) error
 	DelRule(key bpf.RuleLpmKey) error
 	IterRules(fn func(key bpf.RuleLpmKey, val bpf.RuleLpmVal) bool) error
@@ -23,6 +27,10 @@ type MapStore interface {
 	IterConntrack(fn func(key bpf.ConntrackKey, val bpf.ConntrackVal) bool) error
 	DelConntrack(key bpf.ConntrackKey) error
 	CountConntrack() (uint64, error)
+
+	IterConntrack6(fn func(key bpf.Conntrack6Key, val bpf.ConntrackVal) bool) error
+	DelConntrack6(key bpf.Conntrack6Key) error
+	CountConntrack6() (uint64, error)
 }
 
 // RuleLookupStore 为可选扩展接口：在删除规则前读取当前值，便于事务回滚时保留内部 hit_count。

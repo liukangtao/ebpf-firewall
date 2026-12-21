@@ -28,19 +28,23 @@ import (
 )
 
 type memMaps struct {
-	mu        sync.Mutex
-	nicStates map[uint32]bpf.NicStateVal
-	addrIDs   map[bpf.AddrIdKey]uint32
-	rules     map[bpf.RuleLpmKey]bpf.RuleLpmVal
-	conntrack map[bpf.ConntrackKey]bpf.ConntrackVal
+	mu         sync.Mutex
+	nicStates  map[uint32]bpf.NicStateVal
+	addrIDs    map[bpf.AddrIdKey]uint32
+	addr6IDs   map[bpf.Addr6IdKey]uint32
+	rules      map[bpf.RuleLpmKey]bpf.RuleLpmVal
+	conntrack  map[bpf.ConntrackKey]bpf.ConntrackVal
+	conntrack6 map[bpf.Conntrack6Key]bpf.ConntrackVal
 }
 
 func newMemMaps() *memMaps {
 	return &memMaps{
-		nicStates: make(map[uint32]bpf.NicStateVal),
-		addrIDs:   make(map[bpf.AddrIdKey]uint32),
-		rules:     make(map[bpf.RuleLpmKey]bpf.RuleLpmVal),
-		conntrack: make(map[bpf.ConntrackKey]bpf.ConntrackVal),
+		nicStates:  make(map[uint32]bpf.NicStateVal),
+		addrIDs:    make(map[bpf.AddrIdKey]uint32),
+		addr6IDs:   make(map[bpf.Addr6IdKey]uint32),
+		rules:      make(map[bpf.RuleLpmKey]bpf.RuleLpmVal),
+		conntrack:  make(map[bpf.ConntrackKey]bpf.ConntrackVal),
+		conntrack6: make(map[bpf.Conntrack6Key]bpf.ConntrackVal),
 	}
 }
 
@@ -122,6 +126,49 @@ func (m *memMaps) IterConntrack(fn func(bpf.ConntrackKey, bpf.ConntrackVal) bool
 }
 func (m *memMaps) DelConntrack(bpf.ConntrackKey) error { return nil }
 func (m *memMaps) CountConntrack() (uint64, error)     { return 0, nil }
+func (m *memMaps) PutAddr6ID(k bpf.Addr6IdKey, id uint32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addr6IDs[k] = id
+	return nil
+}
+func (m *memMaps) DelAddr6ID(k bpf.Addr6IdKey) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.addr6IDs, k)
+	return nil
+}
+func (m *memMaps) IterAddr6IDs(fn func(bpf.Addr6IdKey, uint32) bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, v := range m.addr6IDs {
+		if !fn(k, v) {
+			break
+		}
+	}
+	return nil
+}
+func (m *memMaps) IterConntrack6(fn func(bpf.Conntrack6Key, bpf.ConntrackVal) bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, v := range m.conntrack6 {
+		if !fn(k, v) {
+			break
+		}
+	}
+	return nil
+}
+func (m *memMaps) DelConntrack6(k bpf.Conntrack6Key) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.conntrack6, k)
+	return nil
+}
+func (m *memMaps) CountConntrack6() (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return uint64(len(m.conntrack6)), nil
+}
 
 type memTC struct{}
 
@@ -343,17 +390,21 @@ func (f *fakePerfSource) Close() error {
 
 func encodeFakeBlockSample(t *testing.T, ifindex uint32) []byte {
 	t.Helper()
+	var srcIP, dstIP [16]byte
+	binary.BigEndian.PutUint32(srcIP[:4], 0x0A000001)
+	binary.BigEndian.PutUint32(dstIP[:4], 0x0A000002)
 	ev := bpf.BlockLogEvent{
 		TimestampNs: 123456789,
 		Ifindex:     ifindex,
-		SrcIP:       model.HostU32ToNetU32(0x0A000001),
-		DstIP:       model.HostU32ToNetU32(0x0A000002),
 		SrcPort:     model.Htons(54321),
 		DstPort:     model.Htons(443),
+		SrcIP:       srcIP,
+		DstIP:       dstIP,
 		Proto:       6,
 		Direction:   bpf.DirIngress,
 		Mode:        bpf.ModeBlacklistTest,
 		Reason:      bpf.ReasonBlacklist,
+		Family:      bpf.FamilyIPv4,
 	}
 	var buf bytes.Buffer
 	if err := binary.Write(&buf, binary.NativeEndian, ev); err != nil {
@@ -827,5 +878,228 @@ func TestGRPCDebugListConntrack(t *testing.T) {
 	resp, err := st.Recv()
 	if err != nil || len(resp.Entries) != 1 || resp.Entries[0].IpA != 0x0A000001 || resp.Entries[0].PortB != 80 {
 		t.Fatalf("unexpected DebugListConntrack resp=(%+v, %v)", resp, err)
+	}
+}
+
+func TestGRPCICMPTypeCodeValidationAndRoundTrip(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "efd-icmp-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	uds, err := AcquireUDSListener(filepath.Join(dir, "d.sock"), 0o600, filepath.Join(dir, "d.lock"))
+	if err != nil {
+		t.Fatalf("AcquireUDSListener: %v", err)
+	}
+	defer uds.Close()
+
+	eng := engine.New(config.DefaultDaemonConfig(), "v-icmp", newMemMaps(), memTC{}, nil, 1, 2, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer eng.Close()
+	srv := NewGRPCServer(eng)
+	go func() { _ = srv.Serve(uds.Listener) }()
+	defer srv.Stop()
+
+	conn, err := grpc.NewClient("unix://"+filepath.Join(dir, "d.sock"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "d.sock"))
+		}))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer conn.Close()
+	cli := firewallv1.NewFirewallServiceClient(conn)
+	ctx := context.Background()
+
+	if _, err := cli.AttachNic(ctx, &firewallv1.AttachNicRequest{Ifindex: 4, Mode: firewallv1.NicMode_NIC_MODE_WHITELIST}); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+
+	// 1. 合法 IPv6 ICMPv6 Type=135（仅 Type）与 IPv4 ICMP Type=0/Code=0 往返保留 presence。
+	zero16 := make([]byte, 16)
+	t135 := uint32(135)
+	t0 := uint32(0)
+	c0 := uint32(0)
+	bs, err := cli.BatchApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("BatchApplyRules: %v", err)
+	}
+	if err := bs.Send(&firewallv1.BatchApplyRulesRequest{
+		Ifindex: 4,
+		UpsertRules: []*firewallv1.Rule{
+			{
+				RuleId: 1, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_WHITELIST,
+				Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV6,
+				PeerIpV6: zero16, Prefixlen: 0, Protocol: uint32(model.ProtoICMPv6), IcmpType: &t135,
+			},
+			{
+				RuleId: 2, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_WHITELIST,
+				Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV4,
+				PeerIp: 0, Prefixlen: 0, Protocol: uint32(model.ProtoICMP), IcmpType: &t0, IcmpCode: &c0,
+			},
+		},
+		Commit: true,
+	}); err != nil {
+		t.Fatalf("BatchApplyRules Send: %v", err)
+	}
+	if _, err := bs.CloseAndRecv(); err != nil {
+		t.Fatalf("BatchApplyRules CloseAndRecv: %v", err)
+	}
+
+	ls, err := cli.ListRules(ctx, &firewallv1.ListRulesRequest{Ifindex: 4})
+	if err != nil {
+		t.Fatalf("ListRules: %v", err)
+	}
+	lr, err := ls.Recv()
+	if err != nil || len(lr.Rules) != 2 {
+		t.Fatalf("ListRules resp=(%+v, %v)", lr, err)
+	}
+	if lr.Rules[0].IcmpType == nil || *lr.Rules[0].IcmpType != 135 || lr.Rules[0].IcmpCode != nil {
+		t.Fatalf("unexpected icmpv6 rule roundtrip: %+v", lr.Rules[0])
+	}
+	if lr.Rules[1].IcmpType == nil || *lr.Rules[1].IcmpType != 0 || lr.Rules[1].IcmpCode == nil || *lr.Rules[1].IcmpCode != 0 {
+		t.Fatalf("unexpected icmp rule roundtrip: %+v", lr.Rules[1])
+	}
+
+	// 2. 非法组合（非 ICMP 协议传 icmp_type）必须返回 INVALID_ARGUMENT。
+	badBS, err := cli.BatchApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("BatchApplyRules bad: %v", err)
+	}
+	_ = badBS.Send(&firewallv1.BatchApplyRulesRequest{
+		Ifindex: 4,
+		UpsertRules: []*firewallv1.Rule{
+			{
+				RuleId: 3, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+				Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV6,
+				PeerIpV6: zero16, Prefixlen: 0, Protocol: uint32(model.ProtoTCP), IcmpType: &t135,
+			},
+		},
+		Commit: true,
+	})
+	if _, err := badBS.CloseAndRecv(); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for tcp with icmp_type, got %v", status.Code(err))
+	}
+}
+
+func TestGRPCIPv6DualStackAndConntrackFamilyFilter(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "efd-v6-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	uds, err := AcquireUDSListener(filepath.Join(dir, "d.sock"), 0o600, filepath.Join(dir, "d.lock"))
+	if err != nil {
+		t.Fatalf("AcquireUDSListener: %v", err)
+	}
+	defer uds.Close()
+
+	maps := newMemMaps()
+	var ip6A, ip6B [16]byte
+	ip6A[0], ip6A[1], ip6A[15] = 0x20, 0x01, 0x01
+	ip6B[0], ip6B[1], ip6B[15] = 0x20, 0x01, 0x02
+	maps.conntrack[bpf.ConntrackKey{
+		Ifindex: 4, IpA: model.HostU32ToNetU32(0x0A000001), IpB: model.HostU32ToNetU32(0x0A000002),
+		PortA: model.Htons(40000), PortB: model.Htons(443), Proto: uint8(model.ProtoTCP),
+	}] = bpf.ConntrackVal{LastSeenNs: 1, Flags: bpf.CTFlagActive}
+	maps.conntrack6[bpf.Conntrack6Key{
+		Ifindex: 4, IpA: ip6A, IpB: ip6B,
+		PortA: model.Htons(50000), PortB: model.Htons(443), Proto: uint8(model.ProtoUDP),
+	}] = bpf.ConntrackVal{LastSeenNs: 1, Flags: bpf.CTFlagActive}
+
+	eng := engine.New(config.DefaultDaemonConfig(), "v-v6", maps, memTC{}, nil, 1, 2, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer eng.Close()
+	srv := NewGRPCServer(eng)
+	go func() { _ = srv.Serve(uds.Listener) }()
+	defer srv.Stop()
+
+	conn, err := grpc.NewClient("unix://"+filepath.Join(dir, "d.sock"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "d.sock"))
+		}))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer conn.Close()
+	cli := firewallv1.NewFirewallServiceClient(conn)
+	ctx := context.Background()
+
+	if _, err := cli.AttachNic(ctx, &firewallv1.AttachNicRequest{Ifindex: 4, Mode: firewallv1.NicMode_NIC_MODE_BLACKLIST}); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+
+	// 1. 双字段冲突（family=ipv6 且 peer_ip!=0）必须返回 INVALID_ARGUMENT。
+	badBS, err := cli.BatchApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("BatchApplyRules bad: %v", err)
+	}
+	_ = badBS.Send(&firewallv1.BatchApplyRulesRequest{
+		Ifindex: 4,
+		UpsertRules: []*firewallv1.Rule{
+			{
+				RuleId: 1, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+				Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV6,
+				PeerIp: 0x0A000001, PeerIpV6: ip6A[:], Prefixlen: 128,
+				Protocol: uint32(model.ProtoTCP), DstPortStart: 443, DstPortEnd: 443,
+			},
+		},
+		Commit: true,
+	})
+	if _, err := badBS.CloseAndRecv(); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for conflicting v4/v6 fields, got %v", status.Code(err))
+	}
+
+	// 2. ::ffff: 映射地址（/120 >= /96）经 gRPC 入库后应规范化为 IPv4 回显。
+	mapped := make([]byte, 16)
+	mapped[10], mapped[11], mapped[12], mapped[13], mapped[14], mapped[15] = 0xff, 0xff, 192, 0, 2, 9
+	bs, err := cli.BatchApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("BatchApplyRules mapped: %v", err)
+	}
+	if err := bs.Send(&firewallv1.BatchApplyRulesRequest{
+		Ifindex: 4,
+		UpsertRules: []*firewallv1.Rule{
+			{
+				RuleId: 2, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+				Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV6,
+				PeerIpV6: mapped, Prefixlen: 120, Protocol: uint32(model.ProtoUDP), DstPortStart: 53, DstPortEnd: 53,
+			},
+		},
+		Commit: true,
+	}); err != nil {
+		t.Fatalf("BatchApplyRules Send mapped: %v", err)
+	}
+	if _, err := bs.CloseAndRecv(); err != nil {
+		t.Fatalf("BatchApplyRules CloseAndRecv mapped: %v", err)
+	}
+	ls, err := cli.ListRules(ctx, &firewallv1.ListRulesRequest{Ifindex: 4})
+	if err != nil {
+		t.Fatalf("ListRules: %v", err)
+	}
+	lr, err := ls.Recv()
+	if err != nil || len(lr.Rules) != 1 || lr.Rules[0].Family != firewallv1.IpFamily_IP_FAMILY_IPV4 || lr.Rules[0].PeerIp != 0xC0000200 || lr.Rules[0].Prefixlen != 24 {
+		t.Fatalf("unexpected normalized mapped rule via gRPC: (%+v, %v)", lr, err)
+	}
+
+	// 3. DebugListConntrack --family v6 仅返回 IPv6 条目；未指定且 limit=1 时只返回 IPv4（验证优先扫 v4）。
+	st6, err := cli.DebugListConntrack(ctx, &firewallv1.DebugListConntrackRequest{Ifindex: 4, Family: firewallv1.IpFamily_IP_FAMILY_IPV6, Limit: 10})
+	if err != nil {
+		t.Fatalf("DebugListConntrack v6: %v", err)
+	}
+	resp6, err := st6.Recv()
+	if err != nil || len(resp6.Entries) != 1 || resp6.Entries[0].Family != firewallv1.IpFamily_IP_FAMILY_IPV6 || !bytes.Equal(resp6.Entries[0].IpAV6, ip6A[:]) {
+		t.Fatalf("unexpected DebugListConntrack v6 resp: (%+v, %v)", resp6, err)
+	}
+	stLim, err := cli.DebugListConntrack(ctx, &firewallv1.DebugListConntrackRequest{Ifindex: 4, Limit: 1})
+	if err != nil {
+		t.Fatalf("DebugListConntrack limit=1: %v", err)
+	}
+	respLim, err := stLim.Recv()
+	// limit=1 时服务端最多收集 limit+1=2 条供客户端探测截断，且优先扫描 IPv4 再扫描 IPv6。
+	if err != nil || len(respLim.Entries) != 2 || respLim.Entries[0].Family != firewallv1.IpFamily_IP_FAMILY_IPV4 || respLim.Entries[1].Family != firewallv1.IpFamily_IP_FAMILY_IPV6 {
+		t.Fatalf("expected IPv4 prioritized under limit=1 (with limit+1 probe), got (%+v, %v)", respLim, err)
 	}
 }

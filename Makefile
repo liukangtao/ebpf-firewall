@@ -10,7 +10,7 @@ LDFLAGS := -s -w \
 	-X ebpf-firewall/internal/version.Commit=$(COMMIT) \
 	-X ebpf-firewall/internal/version.BuildTime=$(BUILD_TIME)
 
-.PHONY: all generate build build-arm64 fmt vet check test test-e2e test-scale clean
+.PHONY: all generate build build-arm64 fmt vet check test test-e2e test-scale test-ipv6-throughput clean
 
 all: build
 
@@ -56,6 +56,9 @@ test-e2e:
 
 test-scale:
 	go test -v -count=1 -tags=scale ./test/...
+
+test-ipv6-throughput:
+	go test -v -count=1 -tags=scale -run '^TestPerformanceIPv6ThroughputE2E$$' ./test
 
 clean:
 	rm -rf $(BIN_DIR)

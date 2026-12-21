@@ -5,11 +5,13 @@ import (
 	"math/bits"
 )
 
-// CIDRPrefix 表示经过 /0 拆分后可写入 addr_id_map 的标准 /1~/32 网段键。
+// CIDRPrefix 表示经过 /0 拆分后可写入 addr_id_map 或 addr6_id_map 的标准网段键。
 type CIDRPrefix struct {
-	HostIP  uint32 // 主机序截断后 IP（用于可读与用户态哈希）
-	NetIP   uint32 // 网络字节序截断后 IP（直接用于 bpf.AddrIdKey.Ip）
-	MaskLen uint8  // 1 ~ 32
+	Family  IpFamily // 零值按 FamilyIPv4 处理
+	HostIP  uint32   // IPv4 主机序截断后 IP（用于可读与用户态哈希）
+	NetIP   uint32   // IPv4 网络字节序截断后 IP（直接用于 bpf.AddrIdKey.Ip）
+	NetIP6  [16]byte // IPv6 网络字节序截断后 IP（直接用于 bpf.Addr6IdKey.Ip）
+	MaskLen uint8    // IPv4: 1 ~ 32，IPv6: 1 ~ 128
 }
 
 // PortPrefix 表示可写入 rule_lpm_map 尾部的 16 位二进制端口前缀。
@@ -36,13 +38,31 @@ func SplitCIDR(hostIP uint32, prefixLen uint8) ([]CIDRPrefix, error) {
 	}
 	if prefixLen == 0 {
 		return []CIDRPrefix{
-			{HostIP: 0x00000000, NetIP: HostU32ToNetU32(0x00000000), MaskLen: 1},
-			{HostIP: 0x80000000, NetIP: HostU32ToNetU32(0x80000000), MaskLen: 1},
+			{Family: FamilyIPv4, HostIP: 0x00000000, NetIP: HostU32ToNetU32(0x00000000), MaskLen: 1},
+			{Family: FamilyIPv4, HostIP: 0x80000000, NetIP: HostU32ToNetU32(0x80000000), MaskLen: 1},
 		}, nil
 	}
 	masked := MaskIPv4HostU32(hostIP, prefixLen)
 	return []CIDRPrefix{
-		{HostIP: masked, NetIP: HostU32ToNetU32(masked), MaskLen: prefixLen},
+		{Family: FamilyIPv4, HostIP: masked, NetIP: HostU32ToNetU32(masked), MaskLen: prefixLen},
+	}, nil
+}
+
+// SplitCIDR6 将 0~128 掩码 IPv6 网段预编译为 /1~/128 条目；::/0 统一拆为 ::/1 与 8000::/1。
+func SplitCIDR6(ip6 [16]byte, prefixLen uint8) ([]CIDRPrefix, error) {
+	if prefixLen > 128 {
+		return nil, fmt.Errorf("ipv6 prefixlen %d out of [0, 128]", prefixLen)
+	}
+	if prefixLen == 0 {
+		var hi [16]byte
+		hi[0] = 0x80
+		return []CIDRPrefix{
+			{Family: FamilyIPv6, NetIP6: [16]byte{}, MaskLen: 1},
+			{Family: FamilyIPv6, NetIP6: hi, MaskLen: 1},
+		}, nil
+	}
+	return []CIDRPrefix{
+		{Family: FamilyIPv6, NetIP6: MaskIPv6(ip6, prefixLen), MaskLen: prefixLen},
 	}, nil
 }
 
@@ -92,13 +112,29 @@ func ExpandRule(r Rule) ([]CompiledKey, error) {
 		return nil, err
 	}
 
-	cidrs, err := SplitCIDR(norm.PeerIP, norm.PrefixLen)
+	var cidrs []CIDRPrefix
+	if norm.Family == FamilyIPv6 {
+		cidrs, err = SplitCIDR6(norm.PeerIPv6, norm.PrefixLen)
+	} else {
+		cidrs, err = SplitCIDR(norm.PeerIP, norm.PrefixLen)
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	var ports []PortPrefix
-	if !norm.Protocol.HasPorts() {
+	if norm.Protocol.HasICMPTypeCode() {
+		switch {
+		case !norm.HasICMPType:
+			ports = []PortPrefix{{Port: 0, NetPort: 0, MaskLen: 0}}
+		case !norm.HasICMPCode:
+			p := uint16(norm.ICMPType) << 8
+			ports = []PortPrefix{{Port: p, NetPort: Htons(p), MaskLen: 8}}
+		default:
+			p := (uint16(norm.ICMPType) << 8) | uint16(norm.ICMPCode)
+			ports = []PortPrefix{{Port: p, NetPort: Htons(p), MaskLen: 16}}
+		}
+	} else if !norm.Protocol.HasPorts() {
 		ports = []PortPrefix{{Port: 0, NetPort: 0, MaskLen: 0}}
 	} else {
 		ports, err = SplitPortRange(norm.DstPortStart, norm.DstPortEnd)

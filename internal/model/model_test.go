@@ -335,6 +335,7 @@ func TestModelEnumsAllConvertersAndStrings(t *testing.T) {
 		{ProtoGRE, "gre"},
 		{ProtoESP, "esp"},
 		{ProtoAH, "ah"},
+		{ProtoICMPv6, "icmpv6"},
 		{ProtoIGMP, "igmp"},
 		{ProtoOSPF, "ospf"},
 		{ProtoVRRP, "vrrp"},
@@ -353,7 +354,7 @@ func TestModelEnumsAllConvertersAndStrings(t *testing.T) {
 	if !ProtoTCP.HasPorts() || !ProtoUDP.HasPorts() || !ProtoSCTP.HasPorts() || !ProtoDCCP.HasPorts() || !ProtoUDPLite.HasPorts() {
 		t.Fatal("port-based protocols should report HasPorts()=true")
 	}
-	if ProtoICMP.HasPorts() || ProtoGRE.HasPorts() || Protocol(200).HasPorts() {
+	if ProtoICMP.HasPorts() || ProtoICMPv6.HasPorts() || ProtoGRE.HasPorts() || Protocol(200).HasPorts() {
 		t.Fatal("non-port protocols should report HasPorts()=false")
 	}
 	if Protocol(0).Valid() || Protocol(0).String() != "unknown(0)" {
@@ -537,5 +538,182 @@ func TestRuleConversionsValidationsAndParsers(t *testing.T) {
 		if _, _, err := ParsePortRange(s); err == nil {
 			t.Fatalf("ParsePortRange(%q) expected error", s)
 		}
+	}
+}
+
+func TestIPv6ParsingMappedAddressesAndProtoValidation(t *testing.T) {
+	// ::/0 拆分
+	c0, err := SplitCIDR6([16]byte{}, 0)
+	if err != nil || len(c0) != 2 || c0[0].MaskLen != 1 || c0[1].MaskLen != 1 || c0[1].NetIP6[0] != 0x80 {
+		t.Fatalf("SplitCIDR6(::/0) = (%+v, %v)", c0, err)
+	}
+	if _, err := SplitCIDR6([16]byte{}, 129); err == nil {
+		t.Fatal("expected SplitCIDR6 /129 error")
+	}
+
+	// ParseCIDR 自动识别 v4/v6 与 ::ffff: 映射规则
+	fam, ip4, _, plen, err := ParseCIDR("::ffff:192.0.2.1")
+	if err != nil || fam != FamilyIPv4 || ip4 != 0xC0000201 || plen != 32 {
+		t.Fatalf("mapped single = (%v, %#x, %d, %v)", fam, ip4, plen, err)
+	}
+	fam, ip4, _, plen, err = ParseCIDR("::ffff:192.0.2.0/120")
+	if err != nil || fam != FamilyIPv4 || ip4 != 0xC0000200 || plen != 24 {
+		t.Fatalf("mapped /120 = (%v, %#x, %d, %v)", fam, ip4, plen, err)
+	}
+	fam, ip4, _, plen, err = ParseCIDR("::ffff:0:0/96")
+	if err != nil || fam != FamilyIPv4 || ip4 != 0 || plen != 0 {
+		t.Fatalf("mapped /96 = (%v, %#x, %d, %v)", fam, ip4, plen, err)
+	}
+	fam, _, ip6, plen, err := ParseCIDR("::ffff:0:0/64")
+	if err != nil || fam != FamilyIPv6 || ip6 != ([16]byte{}) || plen != 64 {
+		t.Fatalf("mapped /64 should stay IPv6 normalized to ::/64, got (%v, %x, %d, %v)", fam, ip6, plen, err)
+	}
+	fam, _, ip6, plen, err = ParseCIDR("2001:db8::1/64")
+	if err != nil || fam != FamilyIPv6 || plen != 64 || FormatIPv6(ip6) != "2001:db8::" {
+		t.Fatalf("ipv6 /64 = (%v, %s, %d, %v)", fam, FormatIPv6(ip6), plen, err)
+	}
+	if _, _, _, _, err := ParseCIDR("fe80::1%eth0"); err == nil {
+		t.Fatal("expected error for IPv6 zone id")
+	}
+
+	// Proto 兼容与冲突校验
+	zero16 := make([]byte, 16)
+	rV6Zero, err := RuleFromProto(&firewallv1.Rule{
+		RuleId: 1, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+		Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV6,
+		PeerIpV6: zero16, Prefixlen: 0, Protocol: uint32(ProtoICMPv6),
+	}, 2)
+	if err != nil || rV6Zero.Family != FamilyIPv6 || rV6Zero.PrefixLen != 0 {
+		t.Fatalf("RuleFromProto(::/0) = (%+v, %v)", rV6Zero, err)
+	}
+	// IPv6 留空 peer_ip_v6 必须报错
+	if _, err := RuleFromProto(&firewallv1.Rule{
+		RuleId: 2, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+		Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV6,
+		Prefixlen: 0, Protocol: uint32(ProtoTCP),
+	}, 2); err == nil {
+		t.Fatal("expected error when family=ipv6 has empty peer_ip_v6")
+	}
+	// 双字段冲突必须报错
+	if _, err := RuleFromProto(&firewallv1.Rule{
+		RuleId: 3, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+		Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV6,
+		PeerIp: 0x0A000001, PeerIpV6: zero16, Prefixlen: 64, Protocol: uint32(ProtoTCP),
+	}, 2); err == nil {
+		t.Fatal("expected conflict error")
+	}
+	if _, err := RuleFromProto(&firewallv1.Rule{
+		RuleId: 4, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+		Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV4,
+		PeerIpV6: zero16, Prefixlen: 24, Protocol: uint32(ProtoTCP),
+	}, 2); err == nil {
+		t.Fatal("expected conflict error for ipv4 with peer_ip_v6")
+	}
+	// 映射前缀经 Proto 传入后应规范化为 IPv4 回显
+	mapped := make([]byte, 16)
+	mapped[10], mapped[11], mapped[12], mapped[13], mapped[14], mapped[15] = 0xff, 0xff, 192, 0, 2, 10
+	rMapped, err := RuleFromProto(&firewallv1.Rule{
+		RuleId: 5, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_WHITELIST,
+		Direction: firewallv1.Direction_DIRECTION_INGRESS, Family: firewallv1.IpFamily_IP_FAMILY_IPV6,
+		PeerIpV6: mapped, Prefixlen: 120, Protocol: uint32(ProtoTCP), DstPortStart: 443, DstPortEnd: 443,
+	}, 2)
+	if err != nil || rMapped.Family != FamilyIPv4 || rMapped.PeerIP != 0xC0000200 || rMapped.PrefixLen != 24 {
+		t.Fatalf("mapped rule normalization = (%+v, %v)", rMapped, err)
+	}
+	if pr := rMapped.ToProto(); pr.Family != firewallv1.IpFamily_IP_FAMILY_IPV4 || len(pr.PeerIpV6) != 0 || pr.PeerIp != 0xC0000200 {
+		t.Fatalf("normalized mapped ToProto = %+v", pr)
+	}
+
+	// FormatMask6Bitmap
+	var bm [4]uint32
+	bm[1] = (1 << 15) | (1 << 31) // /48, /64
+	bm[3] = 1 << 31               // /128
+	if got := FormatMask6Bitmap(bm); got != "/128,/64,/48" {
+		t.Fatalf("FormatMask6Bitmap = %q, want /128,/64,/48", got)
+	}
+	if got := FormatMask6Bitmap([4]uint32{}); got != "-" {
+		t.Fatalf("empty FormatMask6Bitmap = %q, want -", got)
+	}
+}
+
+func TestICMPTypeCodeValidationAndExpand(t *testing.T) {
+	// 1. ICMPv6 未指定 Type/Code -> /0
+	rAll := Rule{
+		RuleID: 1, Ifindex: 2, ListType: ListWhitelist, Direction: DirIngress,
+		Family: FamilyIPv6, PrefixLen: 0, Protocol: ProtoICMPv6,
+	}
+	keys, err := ExpandRule(rAll)
+	if err != nil || len(keys) != 2 || keys[0].Port.Port != 0 || keys[0].Port.MaskLen != 0 {
+		t.Fatalf("expand icmpv6 all = (%+v, %v)", keys, err)
+	}
+
+	// 2. ICMPv6 仅指定 Type=135 -> /8 (135<<8)
+	rType := rAll
+	rType.HasICMPType, rType.ICMPType = true, 135
+	keys, err = ExpandRule(rType)
+	if err != nil || len(keys) != 2 || keys[0].Port.Port != (135<<8) || keys[0].Port.NetPort != Htons(135<<8) || keys[0].Port.MaskLen != 8 {
+		t.Fatalf("expand icmpv6 type=135 = (%+v, %v)", keys, err)
+	}
+
+	// 3. IPv4 ICMP 指定 Type=0, Code=0（确保 0 值不与未设置混淆）-> /16
+	rZero := Rule{
+		RuleID: 2, Ifindex: 2, ListType: ListWhitelist, Direction: DirIngress,
+		Family: FamilyIPv4, PeerIP: 0x0A000001, PrefixLen: 32, Protocol: ProtoICMP,
+		HasICMPType: true, ICMPType: 0, HasICMPCode: true, ICMPCode: 0,
+	}
+	keys, err = ExpandRule(rZero)
+	if err != nil || len(keys) != 1 || keys[0].Port.Port != 0 || keys[0].Port.MaskLen != 16 {
+		t.Fatalf("expand icmp type=0,code=0 = (%+v, %v)", keys, err)
+	}
+	pr := rZero.ToProto()
+	if pr.IcmpType == nil || *pr.IcmpType != 0 || pr.IcmpCode == nil || *pr.IcmpCode != 0 {
+		t.Fatalf("ToProto lost zero icmp_type/icmp_code: %+v", pr)
+	}
+	roundTrip, err := RuleFromProto(pr, 2)
+	if err != nil || !roundTrip.HasICMPType || roundTrip.ICMPType != 0 || !roundTrip.HasICMPCode || roundTrip.ICMPCode != 0 {
+		t.Fatalf("RuleFromProto roundtrip zero icmp = (%+v, %v)", roundTrip, err)
+	}
+
+	// 4. ICMPv6 Type=3, Code=1 -> /16 ((3<<8)|1)
+	rTC := rType
+	rTC.ICMPType, rTC.HasICMPCode, rTC.ICMPCode = 3, true, 1
+	keys, err = ExpandRule(rTC)
+	want := uint16((3 << 8) | 1)
+	if err != nil || len(keys) != 2 || keys[0].Port.Port != want || keys[0].Port.NetPort != Htons(want) || keys[0].Port.MaskLen != 16 {
+		t.Fatalf("expand icmpv6 type=3,code=1 = (%+v, %v)", keys, err)
+	}
+
+	// 5. 非法组合均应拒绝
+	t135 := uint32(135)
+	c0 := uint32(0)
+	bad256 := uint32(256)
+	for name, bad := range map[string]*firewallv1.Rule{
+		"non_icmp_with_type": {
+			RuleId: 10, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			Protocol: uint32(ProtoTCP), IcmpType: &t135,
+		},
+		"code_without_type": {
+			RuleId: 11, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			Protocol: uint32(ProtoICMP), IcmpCode: &c0,
+		},
+		"type_out_of_range": {
+			RuleId: 12, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			Protocol: uint32(ProtoICMP), IcmpType: &bad256,
+		},
+		"code_out_of_range": {
+			RuleId: 13, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			Protocol: uint32(ProtoICMP), IcmpType: &t135, IcmpCode: &bad256,
+		},
+	} {
+		if _, err := RuleFromProto(bad, 2); err == nil {
+			t.Fatalf("%s: expected validation error", name)
+		}
+	}
+	if !ProtoICMP.HasICMPTypeCode() || !ProtoICMPv6.HasICMPTypeCode() || ProtoTCP.HasICMPTypeCode() || ProtoGRE.HasICMPTypeCode() {
+		t.Fatal("HasICMPTypeCode mismatch")
 	}
 }

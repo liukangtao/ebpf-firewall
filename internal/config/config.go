@@ -57,10 +57,12 @@ type DaemonConfig struct {
 	ShutdownTimeout  time.Duration
 	WriteLockTimeout time.Duration
 
-	NicMapSize  uint32
-	CTMapSize   uint32
-	AddrMapSize uint32
-	RuleMapSize uint32
+	NicMapSize   uint32
+	CTMapSize    uint32
+	CT6MapSize   uint32
+	AddrMapSize  uint32
+	Addr6MapSize uint32
+	RuleMapSize  uint32
 
 	TCPTimeout      time.Duration
 	TCPCloseTimeout time.Duration
@@ -88,7 +90,9 @@ func DefaultDaemonConfig() DaemonConfig {
 		WriteLockTimeout: DefaultWriteLockTimeout,
 		NicMapSize:       bpf.DefaultNicMapSize,
 		CTMapSize:        bpf.DefaultCTMapSize,
+		CT6MapSize:       bpf.DefaultCT6MapSize,
 		AddrMapSize:      bpf.DefaultAddrMapSize,
+		Addr6MapSize:     bpf.DefaultAddr6MapSize,
 		RuleMapSize:      bpf.DefaultRuleMapSize,
 		TCPTimeout:       bpf.DefaultTCPTimeout,
 		TCPCloseTimeout:  bpf.DefaultTCPCloseTimeout,
@@ -102,7 +106,9 @@ func (c DaemonConfig) ToBPFOptions() bpf.Options {
 	return bpf.Options{
 		NicMapSize:      c.NicMapSize,
 		CTMapSize:       c.CTMapSize,
+		CT6MapSize:      c.CT6MapSize,
 		AddrMapSize:     c.AddrMapSize,
+		Addr6MapSize:    c.Addr6MapSize,
 		RuleMapSize:     c.RuleMapSize,
 		TCPTimeout:      c.TCPTimeout,
 		TCPCloseTimeout: c.TCPCloseTimeout,
@@ -134,7 +140,9 @@ func LoadDaemonConfig(args []string, getenv func(string) string, helpOut io.Writ
 	tcPriorityVal := uint(cfg.TCPriority)
 	nicMapSize := uint(cfg.NicMapSize)
 	ctMapSize := uint(cfg.CTMapSize)
+	ct6MapSize := uint(cfg.CT6MapSize)
 	addrMapSize := uint(cfg.AddrMapSize)
+	addr6MapSize := uint(cfg.Addr6MapSize)
 	ruleMapSize := uint(cfg.RuleMapSize)
 
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "打印版本信息并退出")
@@ -154,12 +162,14 @@ func LoadDaemonConfig(args []string, getenv func(string) string, helpOut io.Writ
 	fs.DurationVar(&cfg.WriteLockTimeout, "write-lock-timeout", cfg.WriteLockTimeout, "写锁排队等待超时阈值 (env: EFD_WRITE_LOCK_TIMEOUT)")
 	fs.UintVar(&nicMapSize, "nic-map-size", nicMapSize, "nic_state_map 容量上限 (env: EFD_NIC_MAP_SIZE)")
 	fs.UintVar(&ctMapSize, "ct-map-size", ctMapSize, "conntrack_map 容量上限 (env: EFD_CT_MAP_SIZE)")
+	fs.UintVar(&ct6MapSize, "ct6-map-size", ct6MapSize, "conntrack6_map IPv6 容量上限 (env: EFD_CT6_MAP_SIZE)")
 	fs.UintVar(&addrMapSize, "addr-map-size", addrMapSize, "addr_id_map 容量上限 (env: EFD_ADDR_MAP_SIZE)")
+	fs.UintVar(&addr6MapSize, "addr6-map-size", addr6MapSize, "addr6_id_map IPv6 容量上限 (env: EFD_ADDR6_MAP_SIZE)")
 	fs.UintVar(&ruleMapSize, "rule-map-size", ruleMapSize, "rule_lpm_map 容量上限 (env: EFD_RULE_MAP_SIZE)")
 	fs.DurationVar(&cfg.TCPTimeout, "tcp-timeout", cfg.TCPTimeout, "TCP 活跃连接超时 (env: EFD_TCP_TIMEOUT)")
 	fs.DurationVar(&cfg.TCPCloseTimeout, "tcp-close-timeout", cfg.TCPCloseTimeout, "TCP FIN/RST 短超时 (env: EFD_TCP_CLOSE_TIMEOUT)")
 	fs.DurationVar(&cfg.UDPTimeout, "udp-timeout", cfg.UDPTimeout, "UDP 连接超时 (env: EFD_UDP_TIMEOUT)")
-	fs.DurationVar(&cfg.ICMPTimeout, "icmp-timeout", cfg.ICMPTimeout, "ICMP 连接超时 (env: EFD_ICMP_TIMEOUT)")
+	fs.DurationVar(&cfg.ICMPTimeout, "icmp-timeout", cfg.ICMPTimeout, "其他无端口协议连接超时（历史命名；ICMP/ICMPv6 已跳过连接表） (env: EFD_ICMP_TIMEOUT)")
 	fs.BoolVar(&cfg.DropExcessVlan, "drop-excess-vlan", cfg.DropExcessVlan, "剥离 2 层 VLAN 后仍为 VLAN 标签（3 层及以上）时按畸形包丢弃，测试模式记日志 (env: EFD_DROP_EXCESS_VLAN)")
 
 	if err := fs.Parse(args); err != nil {
@@ -193,15 +203,23 @@ func LoadDaemonConfig(args []string, getenv func(string) string, helpOut io.Writ
 	if ctMapSize == 0 || ctMapSize > 0xFFFFFFFF {
 		return DaemonConfig{}, fmt.Errorf("invalid ct-map-size %d", ctMapSize)
 	}
+	if ct6MapSize == 0 || ct6MapSize > 0xFFFFFFFF {
+		return DaemonConfig{}, fmt.Errorf("invalid ct6-map-size %d", ct6MapSize)
+	}
 	if addrMapSize == 0 || addrMapSize > 0xFFFFFFFF {
 		return DaemonConfig{}, fmt.Errorf("invalid addr-map-size %d", addrMapSize)
+	}
+	if addr6MapSize == 0 || addr6MapSize > 0xFFFFFFFF {
+		return DaemonConfig{}, fmt.Errorf("invalid addr6-map-size %d", addr6MapSize)
 	}
 	if ruleMapSize == 0 || ruleMapSize > 0xFFFFFFFF {
 		return DaemonConfig{}, fmt.Errorf("invalid rule-map-size %d", ruleMapSize)
 	}
 	cfg.NicMapSize = uint32(nicMapSize)
 	cfg.CTMapSize = uint32(ctMapSize)
+	cfg.CT6MapSize = uint32(ct6MapSize)
 	cfg.AddrMapSize = uint32(addrMapSize)
+	cfg.Addr6MapSize = uint32(addr6MapSize)
 	cfg.RuleMapSize = uint32(ruleMapSize)
 
 	if err := cfg.Validate(); err != nil {
@@ -258,7 +276,7 @@ func (c DaemonConfig) Validate() error {
 	if c.WriteLockTimeout <= 0 {
 		return errors.New("write-lock-timeout must be > 0")
 	}
-	if c.NicMapSize == 0 || c.CTMapSize == 0 || c.AddrMapSize == 0 || c.RuleMapSize == 0 {
+	if c.NicMapSize == 0 || c.CTMapSize == 0 || c.CT6MapSize == 0 || c.AddrMapSize == 0 || c.Addr6MapSize == 0 || c.RuleMapSize == 0 {
 		return errors.New("all BPF map capacities must be > 0")
 	}
 	if c.TCPTimeout <= 0 || c.TCPCloseTimeout <= 0 || c.UDPTimeout <= 0 || c.ICMPTimeout <= 0 {
@@ -317,7 +335,13 @@ func applyEnvOverrides(cfg *DaemonConfig, getenv func(string) string) error {
 	if err := setEnvUint32(getenv, "EFD_CT_MAP_SIZE", &cfg.CTMapSize); err != nil {
 		return err
 	}
+	if err := setEnvUint32(getenv, "EFD_CT6_MAP_SIZE", &cfg.CT6MapSize); err != nil {
+		return err
+	}
 	if err := setEnvUint32(getenv, "EFD_ADDR_MAP_SIZE", &cfg.AddrMapSize); err != nil {
+		return err
+	}
+	if err := setEnvUint32(getenv, "EFD_ADDR6_MAP_SIZE", &cfg.Addr6MapSize); err != nil {
 		return err
 	}
 	if err := setEnvUint32(getenv, "EFD_RULE_MAP_SIZE", &cfg.RuleMapSize); err != nil {

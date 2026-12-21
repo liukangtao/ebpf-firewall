@@ -445,6 +445,7 @@ func testRule(
 		Ifindex:      ifindex,
 		ListType:     listType,
 		Direction:    direction,
+		Family:       model.FamilyIPv4,
 		PeerIP:       peerIP,
 		PrefixLen:    prefixLen,
 		Protocol:     protocol,

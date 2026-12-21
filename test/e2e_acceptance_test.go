@@ -597,7 +597,7 @@ func TestPacketBoundaryAndProtocolExclusionsE2E(t *testing.T) {
 	sendRaw(buildTruncatedIPv4Frame(dstMAC, srcMAC))
 	sendRaw(buildICMPEchoFrame(dstMAC, srcMAC, h.ipB, h.ipA, 1))
 
-	// 下列报文按业务规则都不得生成阻断日志，随后用一条确定事件作为顺序哨兵。
+	// 下列报文在当前用例规则下均不得生成阻断日志（IPv6 UDP 未命中黑名单规则；ARP 等非 IP 全放行），随后用一条确定事件作为顺序哨兵。
 	sendRaw(buildIPv6UDPFrame(dstMAC, srcMAC, 34004, 24002))
 	sendRaw(buildARPFrame(dstMAC, srcMAC))
 	sendRaw(buildUnsupportedIPv4Frame(dstMAC, srcMAC, h.ipB, h.ipA))

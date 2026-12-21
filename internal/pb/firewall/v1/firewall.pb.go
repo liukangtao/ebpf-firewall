@@ -232,6 +232,57 @@ func (BlockReason) EnumDescriptor() ([]byte, []int) {
 	return file_firewall_v1_firewall_proto_rawDescGZIP(), []int{3}
 }
 
+// IpFamily 标识规则、事件与调试条目所属 IP 地址族。
+// 保留 0（UNSPECIFIED）兼容仅填写 fixed32 字段的旧 IPv4 客户端。
+type IpFamily int32
+
+const (
+	IpFamily_IP_FAMILY_UNSPECIFIED IpFamily = 0
+	IpFamily_IP_FAMILY_IPV4        IpFamily = 1
+	IpFamily_IP_FAMILY_IPV6        IpFamily = 2
+)
+
+// Enum value maps for IpFamily.
+var (
+	IpFamily_name = map[int32]string{
+		0: "IP_FAMILY_UNSPECIFIED",
+		1: "IP_FAMILY_IPV4",
+		2: "IP_FAMILY_IPV6",
+	}
+	IpFamily_value = map[string]int32{
+		"IP_FAMILY_UNSPECIFIED": 0,
+		"IP_FAMILY_IPV4":        1,
+		"IP_FAMILY_IPV6":        2,
+	}
+)
+
+func (x IpFamily) Enum() *IpFamily {
+	p := new(IpFamily)
+	*p = x
+	return p
+}
+
+func (x IpFamily) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (IpFamily) Descriptor() protoreflect.EnumDescriptor {
+	return file_firewall_v1_firewall_proto_enumTypes[4].Descriptor()
+}
+
+func (IpFamily) Type() protoreflect.EnumType {
+	return &file_firewall_v1_firewall_proto_enumTypes[4]
+}
+
+func (x IpFamily) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use IpFamily.Descriptor instead.
+func (IpFamily) EnumDescriptor() ([]byte, []int) {
+	return file_firewall_v1_firewall_proto_rawDescGZIP(), []int{4}
+}
+
 // Rule 表示守护进程持有的原始控制面防火墙规则。
 type Rule struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
@@ -239,14 +290,24 @@ type Rule struct {
 	Ifindex   uint32                 `protobuf:"varint,2,opt,name=ifindex,proto3" json:"ifindex,omitempty"`
 	ListType  ListType               `protobuf:"varint,3,opt,name=list_type,json=listType,proto3,enum=firewall.v1.ListType" json:"list_type,omitempty"`
 	Direction Direction              `protobuf:"varint,4,opt,name=direction,proto3,enum=firewall.v1.Direction" json:"direction,omitempty"`
-	// peer_ip 为 32 位大端无符号整数（如 10.0.0.1 对应 0x0A000001）。
-	PeerIp    uint32 `protobuf:"fixed32,5,opt,name=peer_ip,json=peerIp,proto3" json:"peer_ip,omitempty"`
+	// peer_ip 为 32 位大端无符号整数（如 10.0.0.1 对应 0x0A000001）；IPv6 规则置 0。
+	PeerIp uint32 `protobuf:"fixed32,5,opt,name=peer_ip,json=peerIp,proto3" json:"peer_ip,omitempty"`
+	// prefixlen 为掩码长度（IPv4: 0~32，IPv6: 0~128）。
 	Prefixlen uint32 `protobuf:"varint,6,opt,name=prefixlen,proto3" json:"prefixlen,omitempty"`
-	// protocol 为标准 IANA IPv4 协议号（1~255，如 6=TCP、17=UDP、1=ICMP、132=SCTP、47=GRE）。
+	// protocol 为标准 IANA 协议号（1~255，如 6=TCP、17=UDP、1=ICMP、58=ICMPv6、132=SCTP、47=GRE）。
 	// 协议名称展示由 CLI 或外部调用方负责翻译；无端口协议忽略目的端口字段。
-	Protocol      uint32 `protobuf:"varint,7,opt,name=protocol,proto3" json:"protocol,omitempty"`
-	DstPortStart  uint32 `protobuf:"varint,8,opt,name=dst_port_start,json=dstPortStart,proto3" json:"dst_port_start,omitempty"`
-	DstPortEnd    uint32 `protobuf:"varint,9,opt,name=dst_port_end,json=dstPortEnd,proto3" json:"dst_port_end,omitempty"`
+	Protocol     uint32 `protobuf:"varint,7,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	DstPortStart uint32 `protobuf:"varint,8,opt,name=dst_port_start,json=dstPortStart,proto3" json:"dst_port_start,omitempty"`
+	DstPortEnd   uint32 `protobuf:"varint,9,opt,name=dst_port_end,json=dstPortEnd,proto3" json:"dst_port_end,omitempty"`
+	// family 为可选地址族；UNSPECIFIED 且未传 peer_ip_v6 时按 IPv4 处理。
+	Family IpFamily `protobuf:"varint,10,opt,name=family,proto3,enum=firewall.v1.IpFamily" json:"family,omitempty"`
+	// peer_ip_v6 为 16 字节大端网络序 IPv6 地址；IPv6 规则必须显式传满 16 字节（含 ::/0）。
+	// 合法 IPv4 映射网段（单地址或前 96 位匹配 ::ffff:0:0/96 且 prefixlen>=96）将无损规范化为 IPv4。
+	PeerIpV6 []byte `protobuf:"bytes,11,opt,name=peer_ip_v6,json=peerIpV6,proto3" json:"peer_ip_v6,omitempty"`
+	// icmp_type 为可选 ICMP/ICMPv6 Type（0~255）；仅当 protocol 为 1(ICMP) 或 58(ICMPv6) 时允许设置，不设置表示匹配全部 Type/Code。
+	IcmpType *uint32 `protobuf:"varint,12,opt,name=icmp_type,json=icmpType,proto3,oneof" json:"icmp_type,omitempty"`
+	// icmp_code 为可选 ICMP/ICMPv6 Code（0~255）；仅当同时设置 icmp_type 时允许指定。
+	IcmpCode      *uint32 `protobuf:"varint,13,opt,name=icmp_code,json=icmpCode,proto3,oneof" json:"icmp_code,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -340,6 +401,34 @@ func (x *Rule) GetDstPortStart() uint32 {
 func (x *Rule) GetDstPortEnd() uint32 {
 	if x != nil {
 		return x.DstPortEnd
+	}
+	return 0
+}
+
+func (x *Rule) GetFamily() IpFamily {
+	if x != nil {
+		return x.Family
+	}
+	return IpFamily_IP_FAMILY_UNSPECIFIED
+}
+
+func (x *Rule) GetPeerIpV6() []byte {
+	if x != nil {
+		return x.PeerIpV6
+	}
+	return nil
+}
+
+func (x *Rule) GetIcmpType() uint32 {
+	if x != nil && x.IcmpType != nil {
+		return *x.IcmpType
+	}
+	return 0
+}
+
+func (x *Rule) GetIcmpCode() uint32 {
+	if x != nil && x.IcmpCode != nil {
+		return *x.IcmpCode
 	}
 	return 0
 }
@@ -1285,12 +1374,15 @@ type BlockLogEvent struct {
 	Direction   Direction              `protobuf:"varint,3,opt,name=direction,proto3,enum=firewall.v1.Direction" json:"direction,omitempty"`
 	Mode        NicMode                `protobuf:"varint,4,opt,name=mode,proto3,enum=firewall.v1.NicMode" json:"mode,omitempty"`
 	Reason      BlockReason            `protobuf:"varint,5,opt,name=reason,proto3,enum=firewall.v1.BlockReason" json:"reason,omitempty"`
-	// protocol 为标准 IANA IPv4 协议号（0 表示 IP 头未解析出的早期畸形包）。
-	Protocol      uint32 `protobuf:"varint,6,opt,name=protocol,proto3" json:"protocol,omitempty"`
-	SrcIp         uint32 `protobuf:"fixed32,7,opt,name=src_ip,json=srcIp,proto3" json:"src_ip,omitempty"`
-	DstIp         uint32 `protobuf:"fixed32,8,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`
-	SrcPort       uint32 `protobuf:"varint,9,opt,name=src_port,json=srcPort,proto3" json:"src_port,omitempty"`
-	DstPort       uint32 `protobuf:"varint,10,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`
+	// protocol 为标准 IANA 协议号（IPv6 分片头统一填 44；0 表示未解析出 L4 协议的早期畸形包）。
+	Protocol      uint32   `protobuf:"varint,6,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	SrcIp         uint32   `protobuf:"fixed32,7,opt,name=src_ip,json=srcIp,proto3" json:"src_ip,omitempty"`
+	DstIp         uint32   `protobuf:"fixed32,8,opt,name=dst_ip,json=dstIp,proto3" json:"dst_ip,omitempty"`
+	SrcPort       uint32   `protobuf:"varint,9,opt,name=src_port,json=srcPort,proto3" json:"src_port,omitempty"`
+	DstPort       uint32   `protobuf:"varint,10,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`
+	Family        IpFamily `protobuf:"varint,11,opt,name=family,proto3,enum=firewall.v1.IpFamily" json:"family,omitempty"`
+	SrcIpV6       []byte   `protobuf:"bytes,12,opt,name=src_ip_v6,json=srcIpV6,proto3" json:"src_ip_v6,omitempty"`
+	DstIpV6       []byte   `protobuf:"bytes,13,opt,name=dst_ip_v6,json=dstIpV6,proto3" json:"dst_ip_v6,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1395,6 +1487,27 @@ func (x *BlockLogEvent) GetDstPort() uint32 {
 	return 0
 }
 
+func (x *BlockLogEvent) GetFamily() IpFamily {
+	if x != nil {
+		return x.Family
+	}
+	return IpFamily_IP_FAMILY_UNSPECIFIED
+}
+
+func (x *BlockLogEvent) GetSrcIpV6() []byte {
+	if x != nil {
+		return x.SrcIpV6
+	}
+	return nil
+}
+
+func (x *BlockLogEvent) GetDstIpV6() []byte {
+	if x != nil {
+		return x.DstIpV6
+	}
+	return nil
+}
+
 type DebugListKernelRulesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ifindex       uint32                 `protobuf:"varint,1,opt,name=ifindex,proto3" json:"ifindex,omitempty"`
@@ -1440,12 +1553,15 @@ func (x *DebugListKernelRulesRequest) GetIfindex() uint32 {
 }
 
 type KernelNicState struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Ifindex       uint32                 `protobuf:"varint,1,opt,name=ifindex,proto3" json:"ifindex,omitempty"`
-	Mode          NicMode                `protobuf:"varint,2,opt,name=mode,proto3,enum=firewall.v1.NicMode" json:"mode,omitempty"`
-	MaskBitmap    uint32                 `protobuf:"varint,3,opt,name=mask_bitmap,json=maskBitmap,proto3" json:"mask_bitmap,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Ifindex uint32                 `protobuf:"varint,1,opt,name=ifindex,proto3" json:"ifindex,omitempty"`
+	Mode    NicMode                `protobuf:"varint,2,opt,name=mode,proto3,enum=firewall.v1.NicMode" json:"mode,omitempty"`
+	// mask_bitmap 为 IPv4 掩码位图，bit (masklen-1) 对应 /masklen（bit 0=/1 … bit 31=/32）。
+	MaskBitmap uint32 `protobuf:"varint,3,opt,name=mask_bitmap,json=maskBitmap,proto3" json:"mask_bitmap,omitempty"`
+	// ipv6_mask_bitmap 固定 4 个 uint32，对齐内核 mask6_bitmap[4]（[0]=/1~/32 … [3]=/97~/128，每段 bit 0 为最小掩码、bit 31 为最大掩码）。
+	Ipv6MaskBitmap []uint32 `protobuf:"varint,4,rep,packed,name=ipv6_mask_bitmap,json=ipv6MaskBitmap,proto3" json:"ipv6_mask_bitmap,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *KernelNicState) Reset() {
@@ -1499,19 +1615,29 @@ func (x *KernelNicState) GetMaskBitmap() uint32 {
 	return 0
 }
 
+func (x *KernelNicState) GetIpv6MaskBitmap() []uint32 {
+	if x != nil {
+		return x.Ipv6MaskBitmap
+	}
+	return nil
+}
+
 type KernelRuleEntry struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Ifindex   uint32                 `protobuf:"varint,1,opt,name=ifindex,proto3" json:"ifindex,omitempty"`
 	ListType  ListType               `protobuf:"varint,2,opt,name=list_type,json=listType,proto3,enum=firewall.v1.ListType" json:"list_type,omitempty"`
 	Direction Direction              `protobuf:"varint,3,opt,name=direction,proto3,enum=firewall.v1.Direction" json:"direction,omitempty"`
-	// protocol 为标准 IANA IPv4 协议号（1~255）。
-	Protocol      uint32 `protobuf:"varint,4,opt,name=protocol,proto3" json:"protocol,omitempty"`
-	AddrId        uint32 `protobuf:"varint,5,opt,name=addr_id,json=addrId,proto3" json:"addr_id,omitempty"`
-	PeerIp        uint32 `protobuf:"fixed32,6,opt,name=peer_ip,json=peerIp,proto3" json:"peer_ip,omitempty"`
-	IpMasklen     uint32 `protobuf:"varint,7,opt,name=ip_masklen,json=ipMasklen,proto3" json:"ip_masklen,omitempty"`
-	DstPort       uint32 `protobuf:"varint,8,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`
-	PortMasklen   uint32 `protobuf:"varint,9,opt,name=port_masklen,json=portMasklen,proto3" json:"port_masklen,omitempty"`
-	HitCount      uint64 `protobuf:"varint,10,opt,name=hit_count,json=hitCount,proto3" json:"hit_count,omitempty"`
+	// protocol 为标准 IANA 协议号（1~255）。
+	Protocol  uint32 `protobuf:"varint,4,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	AddrId    uint32 `protobuf:"varint,5,opt,name=addr_id,json=addrId,proto3" json:"addr_id,omitempty"`
+	PeerIp    uint32 `protobuf:"fixed32,6,opt,name=peer_ip,json=peerIp,proto3" json:"peer_ip,omitempty"`
+	IpMasklen uint32 `protobuf:"varint,7,opt,name=ip_masklen,json=ipMasklen,proto3" json:"ip_masklen,omitempty"`
+	// 对于 ICMP(1)/ICMPv6(58)，dst_port 复用为 (icmp_type<<8)|icmp_code，port_masklen 取 0(全部)/8(仅 Type)/16(Type+Code)。
+	DstPort       uint32   `protobuf:"varint,8,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`
+	PortMasklen   uint32   `protobuf:"varint,9,opt,name=port_masklen,json=portMasklen,proto3" json:"port_masklen,omitempty"`
+	HitCount      uint64   `protobuf:"varint,10,opt,name=hit_count,json=hitCount,proto3" json:"hit_count,omitempty"`
+	Family        IpFamily `protobuf:"varint,11,opt,name=family,proto3,enum=firewall.v1.IpFamily" json:"family,omitempty"`
+	PeerIpV6      []byte   `protobuf:"bytes,12,opt,name=peer_ip_v6,json=peerIpV6,proto3" json:"peer_ip_v6,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1616,6 +1742,20 @@ func (x *KernelRuleEntry) GetHitCount() uint64 {
 	return 0
 }
 
+func (x *KernelRuleEntry) GetFamily() IpFamily {
+	if x != nil {
+		return x.Family
+	}
+	return IpFamily_IP_FAMILY_UNSPECIFIED
+}
+
+func (x *KernelRuleEntry) GetPeerIpV6() []byte {
+	if x != nil {
+		return x.PeerIpV6
+	}
+	return nil
+}
+
 type DebugListKernelRulesResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NicStates     []*KernelNicState      `protobuf:"bytes,1,rep,name=nic_states,json=nicStates,proto3" json:"nic_states,omitempty"`
@@ -1672,10 +1812,12 @@ type DebugListConntrackRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// ifindex 为 0 表示查看全部网卡，非 0 表示仅查看指定已挂载网卡。
 	Ifindex uint32 `protobuf:"varint,1,opt,name=ifindex,proto3" json:"ifindex,omitempty"`
-	// protocol 为 0 表示不过滤，1~255 表示按标准 IANA IPv4 协议号过滤。
+	// protocol 为 0 表示不过滤，1~255 表示按标准 IANA 协议号过滤。
 	Protocol uint32 `protobuf:"varint,2,opt,name=protocol,proto3" json:"protocol,omitempty"`
 	// limit 为 0 表示不限制；非 0 时服务端最多收集 limit+1 条以提前停扫并探测截断。
-	Limit         uint32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	Limit uint32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	// family 为 UNSPECIFIED 时先扫 conntrack_map，未满 limit 再扫 conntrack6_map。
+	Family        IpFamily `protobuf:"varint,4,opt,name=family,proto3,enum=firewall.v1.IpFamily" json:"family,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1731,6 +1873,13 @@ func (x *DebugListConntrackRequest) GetLimit() uint32 {
 	return 0
 }
 
+func (x *DebugListConntrackRequest) GetFamily() IpFamily {
+	if x != nil {
+		return x.Family
+	}
+	return IpFamily_IP_FAMILY_UNSPECIFIED
+}
+
 type ConntrackEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ifindex       uint32                 `protobuf:"varint,1,opt,name=ifindex,proto3" json:"ifindex,omitempty"`
@@ -1743,6 +1892,9 @@ type ConntrackEntry struct {
 	Flags         uint32                 `protobuf:"varint,8,opt,name=flags,proto3" json:"flags,omitempty"`
 	IdleMs        int64                  `protobuf:"varint,9,opt,name=idle_ms,json=idleMs,proto3" json:"idle_ms,omitempty"`
 	TtlMs         int64                  `protobuf:"varint,10,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
+	Family        IpFamily               `protobuf:"varint,11,opt,name=family,proto3,enum=firewall.v1.IpFamily" json:"family,omitempty"`
+	IpAV6         []byte                 `protobuf:"bytes,12,opt,name=ip_a_v6,json=ipAV6,proto3" json:"ip_a_v6,omitempty"`
+	IpBV6         []byte                 `protobuf:"bytes,13,opt,name=ip_b_v6,json=ipBV6,proto3" json:"ip_b_v6,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1847,6 +1999,27 @@ func (x *ConntrackEntry) GetTtlMs() int64 {
 	return 0
 }
 
+func (x *ConntrackEntry) GetFamily() IpFamily {
+	if x != nil {
+		return x.Family
+	}
+	return IpFamily_IP_FAMILY_UNSPECIFIED
+}
+
+func (x *ConntrackEntry) GetIpAV6() []byte {
+	if x != nil {
+		return x.IpAV6
+	}
+	return nil
+}
+
+func (x *ConntrackEntry) GetIpBV6() []byte {
+	if x != nil {
+		return x.IpBV6
+	}
+	return nil
+}
+
 type DebugListConntrackResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Entries       []*ConntrackEntry      `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
@@ -1895,7 +2068,7 @@ var File_firewall_v1_firewall_proto protoreflect.FileDescriptor
 
 const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\n" +
-	"\x1afirewall/v1/firewall.proto\x12\vfirewall.v1\"\xbe\x02\n" +
+	"\x1afirewall/v1/firewall.proto\x12\vfirewall.v1\"\xeb\x03\n" +
 	"\x04Rule\x12\x17\n" +
 	"\arule_id\x18\x01 \x01(\x04R\x06ruleId\x12\x18\n" +
 	"\aifindex\x18\x02 \x01(\rR\aifindex\x122\n" +
@@ -1906,7 +2079,17 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\bprotocol\x18\a \x01(\rR\bprotocol\x12$\n" +
 	"\x0edst_port_start\x18\b \x01(\rR\fdstPortStart\x12 \n" +
 	"\fdst_port_end\x18\t \x01(\rR\n" +
-	"dstPortEnd\"\xc6\x01\n" +
+	"dstPortEnd\x12-\n" +
+	"\x06family\x18\n" +
+	" \x01(\x0e2\x15.firewall.v1.IpFamilyR\x06family\x12\x1c\n" +
+	"\n" +
+	"peer_ip_v6\x18\v \x01(\fR\bpeerIpV6\x12 \n" +
+	"\ticmp_type\x18\f \x01(\rH\x00R\bicmpType\x88\x01\x01\x12 \n" +
+	"\ticmp_code\x18\r \x01(\rH\x01R\bicmpCode\x88\x01\x01B\f\n" +
+	"\n" +
+	"_icmp_typeB\f\n" +
+	"\n" +
+	"_icmp_code\"\xc6\x01\n" +
 	"\aNicInfo\x12\x18\n" +
 	"\aifindex\x18\x01 \x01(\rR\aifindex\x12(\n" +
 	"\x04mode\x18\x02 \x01(\x0e2\x14.firewall.v1.NicModeR\x04mode\x12'\n" +
@@ -1965,7 +2148,7 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\x11ListRulesResponse\x12'\n" +
 	"\x05rules\x18\x01 \x03(\v2\x11.firewall.v1.RuleR\x05rules\"5\n" +
 	"\x19SubscribeBlockLogsRequest\x12\x18\n" +
-	"\aifindex\x18\x01 \x01(\rR\aifindex\"\xde\x02\n" +
+	"\aifindex\x18\x01 \x01(\rR\aifindex\"\xc5\x03\n" +
 	"\rBlockLogEvent\x12!\n" +
 	"\ftimestamp_ns\x18\x01 \x01(\x04R\vtimestampNs\x12\x18\n" +
 	"\aifindex\x18\x02 \x01(\rR\aifindex\x124\n" +
@@ -1977,14 +2160,18 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\x06dst_ip\x18\b \x01(\aR\x05dstIp\x12\x19\n" +
 	"\bsrc_port\x18\t \x01(\rR\asrcPort\x12\x19\n" +
 	"\bdst_port\x18\n" +
-	" \x01(\rR\adstPort\"7\n" +
+	" \x01(\rR\adstPort\x12-\n" +
+	"\x06family\x18\v \x01(\x0e2\x15.firewall.v1.IpFamilyR\x06family\x12\x1a\n" +
+	"\tsrc_ip_v6\x18\f \x01(\fR\asrcIpV6\x12\x1a\n" +
+	"\tdst_ip_v6\x18\r \x01(\fR\adstIpV6\"7\n" +
 	"\x1bDebugListKernelRulesRequest\x12\x18\n" +
-	"\aifindex\x18\x01 \x01(\rR\aifindex\"u\n" +
+	"\aifindex\x18\x01 \x01(\rR\aifindex\"\x9f\x01\n" +
 	"\x0eKernelNicState\x12\x18\n" +
 	"\aifindex\x18\x01 \x01(\rR\aifindex\x12(\n" +
 	"\x04mode\x18\x02 \x01(\x0e2\x14.firewall.v1.NicModeR\x04mode\x12\x1f\n" +
 	"\vmask_bitmap\x18\x03 \x01(\rR\n" +
-	"maskBitmap\"\xdd\x02\n" +
+	"maskBitmap\x12(\n" +
+	"\x10ipv6_mask_bitmap\x18\x04 \x03(\rR\x0eipv6MaskBitmap\"\xaa\x03\n" +
 	"\x0fKernelRuleEntry\x12\x18\n" +
 	"\aifindex\x18\x01 \x01(\rR\aifindex\x122\n" +
 	"\tlist_type\x18\x02 \x01(\x0e2\x15.firewall.v1.ListTypeR\blistType\x124\n" +
@@ -1997,15 +2184,19 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\bdst_port\x18\b \x01(\rR\adstPort\x12!\n" +
 	"\fport_masklen\x18\t \x01(\rR\vportMasklen\x12\x1b\n" +
 	"\thit_count\x18\n" +
-	" \x01(\x04R\bhitCount\"\x92\x01\n" +
+	" \x01(\x04R\bhitCount\x12-\n" +
+	"\x06family\x18\v \x01(\x0e2\x15.firewall.v1.IpFamilyR\x06family\x12\x1c\n" +
+	"\n" +
+	"peer_ip_v6\x18\f \x01(\fR\bpeerIpV6\"\x92\x01\n" +
 	"\x1cDebugListKernelRulesResponse\x12:\n" +
 	"\n" +
 	"nic_states\x18\x01 \x03(\v2\x1b.firewall.v1.KernelNicStateR\tnicStates\x126\n" +
-	"\aentries\x18\x02 \x03(\v2\x1c.firewall.v1.KernelRuleEntryR\aentries\"g\n" +
+	"\aentries\x18\x02 \x03(\v2\x1c.firewall.v1.KernelRuleEntryR\aentries\"\x96\x01\n" +
 	"\x19DebugListConntrackRequest\x12\x18\n" +
 	"\aifindex\x18\x01 \x01(\rR\aifindex\x12\x1a\n" +
 	"\bprotocol\x18\x02 \x01(\rR\bprotocol\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\rR\x05limit\"\x82\x02\n" +
+	"\x05limit\x18\x03 \x01(\rR\x05limit\x12-\n" +
+	"\x06family\x18\x04 \x01(\x0e2\x15.firewall.v1.IpFamilyR\x06family\"\xe1\x02\n" +
 	"\x0eConntrackEntry\x12\x18\n" +
 	"\aifindex\x18\x01 \x01(\rR\aifindex\x12\x11\n" +
 	"\x04ip_a\x18\x02 \x01(\aR\x03ipA\x12\x11\n" +
@@ -2018,7 +2209,10 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\x05flags\x18\b \x01(\rR\x05flags\x12\x17\n" +
 	"\aidle_ms\x18\t \x01(\x03R\x06idleMs\x12\x15\n" +
 	"\x06ttl_ms\x18\n" +
-	" \x01(\x03R\x05ttlMs\"S\n" +
+	" \x01(\x03R\x05ttlMs\x12-\n" +
+	"\x06family\x18\v \x01(\x0e2\x15.firewall.v1.IpFamilyR\x06family\x12\x16\n" +
+	"\aip_a_v6\x18\f \x01(\fR\x05ipAV6\x12\x16\n" +
+	"\aip_b_v6\x18\r \x01(\fR\x05ipBV6\"S\n" +
 	"\x1aDebugListConntrackResponse\x125\n" +
 	"\aentries\x18\x01 \x03(\v2\x1b.firewall.v1.ConntrackEntryR\aentries*\xa1\x01\n" +
 	"\aNicMode\x12\x18\n" +
@@ -2041,7 +2235,11 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\x16BLOCK_REASON_BLACKLIST\x10\x01\x12\x1f\n" +
 	"\x1bBLOCK_REASON_WHITELIST_DROP\x10\x02\x12\x19\n" +
 	"\x15BLOCK_REASON_FRAGMENT\x10\x03\x12\x1a\n" +
-	"\x16BLOCK_REASON_MALFORMED\x10\x042\xf4\x06\n" +
+	"\x16BLOCK_REASON_MALFORMED\x10\x04*M\n" +
+	"\bIpFamily\x12\x19\n" +
+	"\x15IP_FAMILY_UNSPECIFIED\x10\x00\x12\x12\n" +
+	"\x0eIP_FAMILY_IPV4\x10\x01\x12\x12\n" +
+	"\x0eIP_FAMILY_IPV6\x10\x022\xf4\x06\n" +
 	"\x0fFirewallService\x12J\n" +
 	"\tGetStatus\x12\x1d.firewall.v1.GetStatusRequest\x1a\x1e.firewall.v1.GetStatusResponse\x12J\n" +
 	"\tAttachNic\x12\x1d.firewall.v1.AttachNicRequest\x1a\x1e.firewall.v1.AttachNicResponse\x12J\n" +
@@ -2067,91 +2265,97 @@ func file_firewall_v1_firewall_proto_rawDescGZIP() []byte {
 	return file_firewall_v1_firewall_proto_rawDescData
 }
 
-var file_firewall_v1_firewall_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_firewall_v1_firewall_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
 var file_firewall_v1_firewall_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
 var file_firewall_v1_firewall_proto_goTypes = []any{
 	(NicMode)(0),                         // 0: firewall.v1.NicMode
 	(ListType)(0),                        // 1: firewall.v1.ListType
 	(Direction)(0),                       // 2: firewall.v1.Direction
 	(BlockReason)(0),                     // 3: firewall.v1.BlockReason
-	(*Rule)(nil),                         // 4: firewall.v1.Rule
-	(*NicInfo)(nil),                      // 5: firewall.v1.NicInfo
-	(*MapUsage)(nil),                     // 6: firewall.v1.MapUsage
-	(*GetStatusRequest)(nil),             // 7: firewall.v1.GetStatusRequest
-	(*GetStatusResponse)(nil),            // 8: firewall.v1.GetStatusResponse
-	(*AttachNicRequest)(nil),             // 9: firewall.v1.AttachNicRequest
-	(*AttachNicResponse)(nil),            // 10: firewall.v1.AttachNicResponse
-	(*DetachNicRequest)(nil),             // 11: firewall.v1.DetachNicRequest
-	(*DetachNicResponse)(nil),            // 12: firewall.v1.DetachNicResponse
-	(*SetNicModeRequest)(nil),            // 13: firewall.v1.SetNicModeRequest
-	(*SetNicModeResponse)(nil),           // 14: firewall.v1.SetNicModeResponse
-	(*BatchApplyRulesRequest)(nil),       // 15: firewall.v1.BatchApplyRulesRequest
-	(*BatchApplyRulesResponse)(nil),      // 16: firewall.v1.BatchApplyRulesResponse
-	(*SyncRulesRequest)(nil),             // 17: firewall.v1.SyncRulesRequest
-	(*SyncRulesResponse)(nil),            // 18: firewall.v1.SyncRulesResponse
-	(*ListRulesRequest)(nil),             // 19: firewall.v1.ListRulesRequest
-	(*ListRulesResponse)(nil),            // 20: firewall.v1.ListRulesResponse
-	(*SubscribeBlockLogsRequest)(nil),    // 21: firewall.v1.SubscribeBlockLogsRequest
-	(*BlockLogEvent)(nil),                // 22: firewall.v1.BlockLogEvent
-	(*DebugListKernelRulesRequest)(nil),  // 23: firewall.v1.DebugListKernelRulesRequest
-	(*KernelNicState)(nil),               // 24: firewall.v1.KernelNicState
-	(*KernelRuleEntry)(nil),              // 25: firewall.v1.KernelRuleEntry
-	(*DebugListKernelRulesResponse)(nil), // 26: firewall.v1.DebugListKernelRulesResponse
-	(*DebugListConntrackRequest)(nil),    // 27: firewall.v1.DebugListConntrackRequest
-	(*ConntrackEntry)(nil),               // 28: firewall.v1.ConntrackEntry
-	(*DebugListConntrackResponse)(nil),   // 29: firewall.v1.DebugListConntrackResponse
+	(IpFamily)(0),                        // 4: firewall.v1.IpFamily
+	(*Rule)(nil),                         // 5: firewall.v1.Rule
+	(*NicInfo)(nil),                      // 6: firewall.v1.NicInfo
+	(*MapUsage)(nil),                     // 7: firewall.v1.MapUsage
+	(*GetStatusRequest)(nil),             // 8: firewall.v1.GetStatusRequest
+	(*GetStatusResponse)(nil),            // 9: firewall.v1.GetStatusResponse
+	(*AttachNicRequest)(nil),             // 10: firewall.v1.AttachNicRequest
+	(*AttachNicResponse)(nil),            // 11: firewall.v1.AttachNicResponse
+	(*DetachNicRequest)(nil),             // 12: firewall.v1.DetachNicRequest
+	(*DetachNicResponse)(nil),            // 13: firewall.v1.DetachNicResponse
+	(*SetNicModeRequest)(nil),            // 14: firewall.v1.SetNicModeRequest
+	(*SetNicModeResponse)(nil),           // 15: firewall.v1.SetNicModeResponse
+	(*BatchApplyRulesRequest)(nil),       // 16: firewall.v1.BatchApplyRulesRequest
+	(*BatchApplyRulesResponse)(nil),      // 17: firewall.v1.BatchApplyRulesResponse
+	(*SyncRulesRequest)(nil),             // 18: firewall.v1.SyncRulesRequest
+	(*SyncRulesResponse)(nil),            // 19: firewall.v1.SyncRulesResponse
+	(*ListRulesRequest)(nil),             // 20: firewall.v1.ListRulesRequest
+	(*ListRulesResponse)(nil),            // 21: firewall.v1.ListRulesResponse
+	(*SubscribeBlockLogsRequest)(nil),    // 22: firewall.v1.SubscribeBlockLogsRequest
+	(*BlockLogEvent)(nil),                // 23: firewall.v1.BlockLogEvent
+	(*DebugListKernelRulesRequest)(nil),  // 24: firewall.v1.DebugListKernelRulesRequest
+	(*KernelNicState)(nil),               // 25: firewall.v1.KernelNicState
+	(*KernelRuleEntry)(nil),              // 26: firewall.v1.KernelRuleEntry
+	(*DebugListKernelRulesResponse)(nil), // 27: firewall.v1.DebugListKernelRulesResponse
+	(*DebugListConntrackRequest)(nil),    // 28: firewall.v1.DebugListConntrackRequest
+	(*ConntrackEntry)(nil),               // 29: firewall.v1.ConntrackEntry
+	(*DebugListConntrackResponse)(nil),   // 30: firewall.v1.DebugListConntrackResponse
 }
 var file_firewall_v1_firewall_proto_depIdxs = []int32{
 	1,  // 0: firewall.v1.Rule.list_type:type_name -> firewall.v1.ListType
 	2,  // 1: firewall.v1.Rule.direction:type_name -> firewall.v1.Direction
-	0,  // 2: firewall.v1.NicInfo.mode:type_name -> firewall.v1.NicMode
-	5,  // 3: firewall.v1.GetStatusResponse.nics:type_name -> firewall.v1.NicInfo
-	6,  // 4: firewall.v1.GetStatusResponse.map_usages:type_name -> firewall.v1.MapUsage
-	0,  // 5: firewall.v1.AttachNicRequest.mode:type_name -> firewall.v1.NicMode
-	5,  // 6: firewall.v1.AttachNicResponse.nic:type_name -> firewall.v1.NicInfo
-	0,  // 7: firewall.v1.SetNicModeRequest.mode:type_name -> firewall.v1.NicMode
-	5,  // 8: firewall.v1.SetNicModeResponse.nic:type_name -> firewall.v1.NicInfo
-	4,  // 9: firewall.v1.BatchApplyRulesRequest.upsert_rules:type_name -> firewall.v1.Rule
-	5,  // 10: firewall.v1.BatchApplyRulesResponse.nic:type_name -> firewall.v1.NicInfo
-	4,  // 11: firewall.v1.SyncRulesRequest.rules:type_name -> firewall.v1.Rule
-	5,  // 12: firewall.v1.SyncRulesResponse.nic:type_name -> firewall.v1.NicInfo
-	1,  // 13: firewall.v1.ListRulesRequest.list_type:type_name -> firewall.v1.ListType
-	2,  // 14: firewall.v1.ListRulesRequest.direction:type_name -> firewall.v1.Direction
-	4,  // 15: firewall.v1.ListRulesResponse.rules:type_name -> firewall.v1.Rule
-	2,  // 16: firewall.v1.BlockLogEvent.direction:type_name -> firewall.v1.Direction
-	0,  // 17: firewall.v1.BlockLogEvent.mode:type_name -> firewall.v1.NicMode
-	3,  // 18: firewall.v1.BlockLogEvent.reason:type_name -> firewall.v1.BlockReason
-	0,  // 19: firewall.v1.KernelNicState.mode:type_name -> firewall.v1.NicMode
-	1,  // 20: firewall.v1.KernelRuleEntry.list_type:type_name -> firewall.v1.ListType
-	2,  // 21: firewall.v1.KernelRuleEntry.direction:type_name -> firewall.v1.Direction
-	24, // 22: firewall.v1.DebugListKernelRulesResponse.nic_states:type_name -> firewall.v1.KernelNicState
-	25, // 23: firewall.v1.DebugListKernelRulesResponse.entries:type_name -> firewall.v1.KernelRuleEntry
-	28, // 24: firewall.v1.DebugListConntrackResponse.entries:type_name -> firewall.v1.ConntrackEntry
-	7,  // 25: firewall.v1.FirewallService.GetStatus:input_type -> firewall.v1.GetStatusRequest
-	9,  // 26: firewall.v1.FirewallService.AttachNic:input_type -> firewall.v1.AttachNicRequest
-	11, // 27: firewall.v1.FirewallService.DetachNic:input_type -> firewall.v1.DetachNicRequest
-	13, // 28: firewall.v1.FirewallService.SetNicMode:input_type -> firewall.v1.SetNicModeRequest
-	15, // 29: firewall.v1.FirewallService.BatchApplyRules:input_type -> firewall.v1.BatchApplyRulesRequest
-	17, // 30: firewall.v1.FirewallService.SyncRules:input_type -> firewall.v1.SyncRulesRequest
-	19, // 31: firewall.v1.FirewallService.ListRules:input_type -> firewall.v1.ListRulesRequest
-	21, // 32: firewall.v1.FirewallService.SubscribeBlockLogs:input_type -> firewall.v1.SubscribeBlockLogsRequest
-	23, // 33: firewall.v1.FirewallService.DebugListKernelRules:input_type -> firewall.v1.DebugListKernelRulesRequest
-	27, // 34: firewall.v1.FirewallService.DebugListConntrack:input_type -> firewall.v1.DebugListConntrackRequest
-	8,  // 35: firewall.v1.FirewallService.GetStatus:output_type -> firewall.v1.GetStatusResponse
-	10, // 36: firewall.v1.FirewallService.AttachNic:output_type -> firewall.v1.AttachNicResponse
-	12, // 37: firewall.v1.FirewallService.DetachNic:output_type -> firewall.v1.DetachNicResponse
-	14, // 38: firewall.v1.FirewallService.SetNicMode:output_type -> firewall.v1.SetNicModeResponse
-	16, // 39: firewall.v1.FirewallService.BatchApplyRules:output_type -> firewall.v1.BatchApplyRulesResponse
-	18, // 40: firewall.v1.FirewallService.SyncRules:output_type -> firewall.v1.SyncRulesResponse
-	20, // 41: firewall.v1.FirewallService.ListRules:output_type -> firewall.v1.ListRulesResponse
-	22, // 42: firewall.v1.FirewallService.SubscribeBlockLogs:output_type -> firewall.v1.BlockLogEvent
-	26, // 43: firewall.v1.FirewallService.DebugListKernelRules:output_type -> firewall.v1.DebugListKernelRulesResponse
-	29, // 44: firewall.v1.FirewallService.DebugListConntrack:output_type -> firewall.v1.DebugListConntrackResponse
-	35, // [35:45] is the sub-list for method output_type
-	25, // [25:35] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	4,  // 2: firewall.v1.Rule.family:type_name -> firewall.v1.IpFamily
+	0,  // 3: firewall.v1.NicInfo.mode:type_name -> firewall.v1.NicMode
+	6,  // 4: firewall.v1.GetStatusResponse.nics:type_name -> firewall.v1.NicInfo
+	7,  // 5: firewall.v1.GetStatusResponse.map_usages:type_name -> firewall.v1.MapUsage
+	0,  // 6: firewall.v1.AttachNicRequest.mode:type_name -> firewall.v1.NicMode
+	6,  // 7: firewall.v1.AttachNicResponse.nic:type_name -> firewall.v1.NicInfo
+	0,  // 8: firewall.v1.SetNicModeRequest.mode:type_name -> firewall.v1.NicMode
+	6,  // 9: firewall.v1.SetNicModeResponse.nic:type_name -> firewall.v1.NicInfo
+	5,  // 10: firewall.v1.BatchApplyRulesRequest.upsert_rules:type_name -> firewall.v1.Rule
+	6,  // 11: firewall.v1.BatchApplyRulesResponse.nic:type_name -> firewall.v1.NicInfo
+	5,  // 12: firewall.v1.SyncRulesRequest.rules:type_name -> firewall.v1.Rule
+	6,  // 13: firewall.v1.SyncRulesResponse.nic:type_name -> firewall.v1.NicInfo
+	1,  // 14: firewall.v1.ListRulesRequest.list_type:type_name -> firewall.v1.ListType
+	2,  // 15: firewall.v1.ListRulesRequest.direction:type_name -> firewall.v1.Direction
+	5,  // 16: firewall.v1.ListRulesResponse.rules:type_name -> firewall.v1.Rule
+	2,  // 17: firewall.v1.BlockLogEvent.direction:type_name -> firewall.v1.Direction
+	0,  // 18: firewall.v1.BlockLogEvent.mode:type_name -> firewall.v1.NicMode
+	3,  // 19: firewall.v1.BlockLogEvent.reason:type_name -> firewall.v1.BlockReason
+	4,  // 20: firewall.v1.BlockLogEvent.family:type_name -> firewall.v1.IpFamily
+	0,  // 21: firewall.v1.KernelNicState.mode:type_name -> firewall.v1.NicMode
+	1,  // 22: firewall.v1.KernelRuleEntry.list_type:type_name -> firewall.v1.ListType
+	2,  // 23: firewall.v1.KernelRuleEntry.direction:type_name -> firewall.v1.Direction
+	4,  // 24: firewall.v1.KernelRuleEntry.family:type_name -> firewall.v1.IpFamily
+	25, // 25: firewall.v1.DebugListKernelRulesResponse.nic_states:type_name -> firewall.v1.KernelNicState
+	26, // 26: firewall.v1.DebugListKernelRulesResponse.entries:type_name -> firewall.v1.KernelRuleEntry
+	4,  // 27: firewall.v1.DebugListConntrackRequest.family:type_name -> firewall.v1.IpFamily
+	4,  // 28: firewall.v1.ConntrackEntry.family:type_name -> firewall.v1.IpFamily
+	29, // 29: firewall.v1.DebugListConntrackResponse.entries:type_name -> firewall.v1.ConntrackEntry
+	8,  // 30: firewall.v1.FirewallService.GetStatus:input_type -> firewall.v1.GetStatusRequest
+	10, // 31: firewall.v1.FirewallService.AttachNic:input_type -> firewall.v1.AttachNicRequest
+	12, // 32: firewall.v1.FirewallService.DetachNic:input_type -> firewall.v1.DetachNicRequest
+	14, // 33: firewall.v1.FirewallService.SetNicMode:input_type -> firewall.v1.SetNicModeRequest
+	16, // 34: firewall.v1.FirewallService.BatchApplyRules:input_type -> firewall.v1.BatchApplyRulesRequest
+	18, // 35: firewall.v1.FirewallService.SyncRules:input_type -> firewall.v1.SyncRulesRequest
+	20, // 36: firewall.v1.FirewallService.ListRules:input_type -> firewall.v1.ListRulesRequest
+	22, // 37: firewall.v1.FirewallService.SubscribeBlockLogs:input_type -> firewall.v1.SubscribeBlockLogsRequest
+	24, // 38: firewall.v1.FirewallService.DebugListKernelRules:input_type -> firewall.v1.DebugListKernelRulesRequest
+	28, // 39: firewall.v1.FirewallService.DebugListConntrack:input_type -> firewall.v1.DebugListConntrackRequest
+	9,  // 40: firewall.v1.FirewallService.GetStatus:output_type -> firewall.v1.GetStatusResponse
+	11, // 41: firewall.v1.FirewallService.AttachNic:output_type -> firewall.v1.AttachNicResponse
+	13, // 42: firewall.v1.FirewallService.DetachNic:output_type -> firewall.v1.DetachNicResponse
+	15, // 43: firewall.v1.FirewallService.SetNicMode:output_type -> firewall.v1.SetNicModeResponse
+	17, // 44: firewall.v1.FirewallService.BatchApplyRules:output_type -> firewall.v1.BatchApplyRulesResponse
+	19, // 45: firewall.v1.FirewallService.SyncRules:output_type -> firewall.v1.SyncRulesResponse
+	21, // 46: firewall.v1.FirewallService.ListRules:output_type -> firewall.v1.ListRulesResponse
+	23, // 47: firewall.v1.FirewallService.SubscribeBlockLogs:output_type -> firewall.v1.BlockLogEvent
+	27, // 48: firewall.v1.FirewallService.DebugListKernelRules:output_type -> firewall.v1.DebugListKernelRulesResponse
+	30, // 49: firewall.v1.FirewallService.DebugListConntrack:output_type -> firewall.v1.DebugListConntrackResponse
+	40, // [40:50] is the sub-list for method output_type
+	30, // [30:40] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_firewall_v1_firewall_proto_init() }
@@ -2159,12 +2363,13 @@ func file_firewall_v1_firewall_proto_init() {
 	if File_firewall_v1_firewall_proto != nil {
 		return
 	}
+	file_firewall_v1_firewall_proto_msgTypes[0].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_firewall_v1_firewall_proto_rawDesc), len(file_firewall_v1_firewall_proto_rawDesc)),
-			NumEnums:      4,
+			NumEnums:      5,
 			NumMessages:   26,
 			NumExtensions: 0,
 			NumServices:   1,

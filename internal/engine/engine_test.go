@@ -17,35 +17,43 @@ import (
 )
 
 type fakeMapStore struct {
-	mu        sync.Mutex
-	nicStates map[uint32]bpf.NicStateVal
-	addrIDs   map[bpf.AddrIdKey]uint32
-	rules     map[bpf.RuleLpmKey]bpf.RuleLpmVal
-	conntrack map[bpf.ConntrackKey]bpf.ConntrackVal
+	mu         sync.Mutex
+	nicStates  map[uint32]bpf.NicStateVal
+	addrIDs    map[bpf.AddrIdKey]uint32
+	addr6IDs   map[bpf.Addr6IdKey]uint32
+	rules      map[bpf.RuleLpmKey]bpf.RuleLpmVal
+	conntrack  map[bpf.ConntrackKey]bpf.ConntrackVal
+	conntrack6 map[bpf.Conntrack6Key]bpf.ConntrackVal
 
-	failPutAddrAt int
-	putAddrCalls  int
-	failPutRuleAt int
-	putRuleCalls  int
-	failPutNicAt  int
-	putNicCalls   int
-	failDelRuleAt int
-	delRuleCalls  int
-	failDelAddrAt int
-	delAddrCalls  int
-	failIterNic   error
-	failIterAddr  error
-	failIterRules error
-	failIterCT    error
-	countCTCalls  int
+	failPutAddrAt  int
+	putAddrCalls   int
+	failPutAddr6At int
+	putAddr6Calls  int
+	failPutRuleAt  int
+	putRuleCalls   int
+	failPutNicAt   int
+	putNicCalls    int
+	failDelRuleAt  int
+	delRuleCalls   int
+	failDelAddrAt  int
+	delAddrCalls   int
+	failIterNic    error
+	failIterAddr   error
+	failIterAddr6  error
+	failIterRules  error
+	failIterCT     error
+	failIterCT6    error
+	countCTCalls   int
 }
 
 func newFakeMapStore() *fakeMapStore {
 	return &fakeMapStore{
-		nicStates: make(map[uint32]bpf.NicStateVal),
-		addrIDs:   make(map[bpf.AddrIdKey]uint32),
-		rules:     make(map[bpf.RuleLpmKey]bpf.RuleLpmVal),
-		conntrack: make(map[bpf.ConntrackKey]bpf.ConntrackVal),
+		nicStates:  make(map[uint32]bpf.NicStateVal),
+		addrIDs:    make(map[bpf.AddrIdKey]uint32),
+		addr6IDs:   make(map[bpf.Addr6IdKey]uint32),
+		rules:      make(map[bpf.RuleLpmKey]bpf.RuleLpmVal),
+		conntrack:  make(map[bpf.ConntrackKey]bpf.ConntrackVal),
+		conntrack6: make(map[bpf.Conntrack6Key]bpf.ConntrackVal),
 	}
 }
 
@@ -118,6 +126,44 @@ func (f *fakeMapStore) IterAddrIDs(fn func(bpf.AddrIdKey, uint32) bool) error {
 	}
 	cp := make(map[bpf.AddrIdKey]uint32, len(f.addrIDs))
 	for k, v := range f.addrIDs {
+		cp[k] = v
+	}
+	f.mu.Unlock()
+	for k, v := range cp {
+		if !fn(k, v) {
+			break
+		}
+	}
+	return nil
+}
+
+func (f *fakeMapStore) PutAddr6ID(key bpf.Addr6IdKey, addrID uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putAddr6Calls++
+	if f.failPutAddr6At > 0 && f.putAddr6Calls == f.failPutAddr6At {
+		return errors.New("injected PutAddr6ID failure")
+	}
+	f.addr6IDs[key] = addrID
+	return nil
+}
+
+func (f *fakeMapStore) DelAddr6ID(key bpf.Addr6IdKey) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.addr6IDs, key)
+	return nil
+}
+
+func (f *fakeMapStore) IterAddr6IDs(fn func(bpf.Addr6IdKey, uint32) bool) error {
+	f.mu.Lock()
+	if f.failIterAddr6 != nil {
+		err := f.failIterAddr6
+		f.mu.Unlock()
+		return err
+	}
+	cp := make(map[bpf.Addr6IdKey]uint32, len(f.addr6IDs))
+	for k, v := range f.addr6IDs {
 		cp[k] = v
 	}
 	f.mu.Unlock()
@@ -210,6 +256,39 @@ func (f *fakeMapStore) CountConntrack() (uint64, error) {
 	defer f.mu.Unlock()
 	f.countCTCalls++
 	return uint64(len(f.conntrack)), nil
+}
+
+func (f *fakeMapStore) IterConntrack6(fn func(bpf.Conntrack6Key, bpf.ConntrackVal) bool) error {
+	f.mu.Lock()
+	if f.failIterCT6 != nil {
+		err := f.failIterCT6
+		f.mu.Unlock()
+		return err
+	}
+	cp := make(map[bpf.Conntrack6Key]bpf.ConntrackVal, len(f.conntrack6))
+	for k, v := range f.conntrack6 {
+		cp[k] = v
+	}
+	f.mu.Unlock()
+	for k, v := range cp {
+		if !fn(k, v) {
+			break
+		}
+	}
+	return nil
+}
+
+func (f *fakeMapStore) DelConntrack6(key bpf.Conntrack6Key) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.conntrack6, key)
+	return nil
+}
+
+func (f *fakeMapStore) CountConntrack6() (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return uint64(len(f.conntrack6)), nil
 }
 
 type fakeTC struct {
@@ -503,17 +582,21 @@ func TestConntrackGCAndLinkDeleteAndPerfLog(t *testing.T) {
 		t.Fatalf("SubscribeBlockLogs: %v", err)
 	}
 
+	var srcIP, dstIP [16]byte
+	binary.BigEndian.PutUint32(srcIP[:4], 0x0A000001)
+	binary.BigEndian.PutUint32(dstIP[:4], 0x0A000002)
 	rawEvt := bpf.BlockLogEvent{
 		TimestampNs: 999,
 		Ifindex:     7,
-		SrcIP:       model.HostU32ToNetU32(0x0A000001),
-		DstIP:       model.HostU32ToNetU32(0x0A000002),
 		SrcPort:     model.Htons(12345),
 		DstPort:     model.Htons(443),
+		SrcIP:       srcIP,
+		DstIP:       dstIP,
 		Proto:       6,
 		Direction:   bpf.DirIngress,
 		Mode:        bpf.ModeBlacklistTest,
 		Reason:      bpf.ReasonBlacklist,
+		Family:      bpf.FamilyIPv4,
 	}
 	var buf bytes.Buffer
 	if err := binary.Write(&buf, binary.NativeEndian, rawEvt); err != nil {
@@ -615,9 +698,9 @@ func TestEngineLifecycleBackgroundWorkersAndClose(t *testing.T) {
 		t.Fatalf("AttachNic 4: %v", err)
 	}
 
-	// 验证 GetStatus 汇总。
+	// 验证 GetStatus 汇总（6 张核心数据 Map）。
 	st, err := eng.GetStatus(ctx)
-	if err != nil || !st.Ready || st.Version != "v-bg" || len(st.Nics) != 3 || len(st.MapUsages) != 4 {
+	if err != nil || !st.Ready || st.Version != "v-bg" || len(st.Nics) != 3 || len(st.MapUsages) != 6 {
 		t.Fatalf("GetStatus = (%+v, %v)", st, err)
 	}
 
@@ -626,7 +709,7 @@ func TestEngineLifecycleBackgroundWorkersAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubscribeBlockLogs: %v", err)
 	}
-	perf.ch <- []byte{1, 2, 3} // 长度不足 < 32，应跳过
+	perf.ch <- []byte{1, 2, 3} // 长度不足 < 56，应跳过
 	perf.ch <- encodePerfEvent(t, bpf.BlockLogEvent{
 		TimestampNs: 777,
 		Ifindex:     4,
@@ -1172,12 +1255,12 @@ func TestDebugListConntrackFilterLimitAndEndian(t *testing.T) {
 	maps.mu.Unlock()
 
 	// 未挂载网卡应报 ErrNicNotAttached。
-	if _, err := eng.DebugListConntrack(99, 0, 10); !errors.Is(err, ErrNicNotAttached) {
+	if _, err := eng.DebugListConntrack(99, 0, 0, 10); !errors.Is(err, ErrNicNotAttached) {
 		t.Fatalf("expected ErrNicNotAttached, got %v", err)
 	}
 
 	// 按网卡 2 + TCP 过滤并核对端序还原与 closing 短超时 TTL（10s - 2s = 8s）。
-	tcpEntries, err := eng.DebugListConntrack(2, uint8(model.ProtoTCP), 10)
+	tcpEntries, err := eng.DebugListConntrack(2, uint8(model.ProtoTCP), model.FamilyIPv4, 10)
 	if err != nil || len(tcpEntries) != 1 {
 		t.Fatalf("tcp entries = (%+v, %v)", tcpEntries, err)
 	}
@@ -1188,14 +1271,190 @@ func TestDebugListConntrackFilterLimitAndEndian(t *testing.T) {
 	}
 
 	// GRE 沿用 ICMP 15s 超时，空闲 30s 应判定 TTLMs=0（expired）。
-	greEntries, err := eng.DebugListConntrack(2, uint8(model.ProtoGRE), 10)
+	greEntries, err := eng.DebugListConntrack(2, uint8(model.ProtoGRE), model.FamilyIPv4, 10)
 	if err != nil || len(greEntries) != 1 || greEntries[0].TTLMs != 0 || greEntries[0].IdleMs != 30000 {
 		t.Fatalf("unexpected GRE conntrack entry: (%+v, %v)", greEntries, err)
 	}
 
 	// limit=1 时服务端应最多返回 limit+1=2 条用于截断探测，而不是全量 3 条。
-	limited, err := eng.DebugListConntrack(0, 0, 1)
+	limited, err := eng.DebugListConntrack(0, 0, 0, 1)
 	if err != nil || len(limited) != 2 {
 		t.Fatalf("expected limit+1=2 entries, got %d (err=%v)", len(limited), err)
+	}
+
+	// IPv6 连接条目过滤、端序与双栈先后扫描顺序。
+	var ip6A, ip6B [16]byte
+	ip6A[0], ip6A[1], ip6A[15] = 0x20, 0x01, 0x01
+	ip6B[0], ip6B[1], ip6B[15] = 0x20, 0x01, 0x02
+	maps.mu.Lock()
+	maps.conntrack6[bpf.Conntrack6Key{
+		Ifindex: 2,
+		IpA:     ip6A,
+		IpB:     ip6B,
+		Proto:   uint8(model.ProtoICMPv6),
+	}] = bpf.ConntrackVal{LastSeenNs: fixedNow - 20*1e9, Flags: bpf.CTFlagActive}
+	maps.mu.Unlock()
+
+	v6Entries, err := eng.DebugListConntrack(2, uint8(model.ProtoICMPv6), model.FamilyIPv6, 10)
+	if err != nil || len(v6Entries) != 1 || v6Entries[0].Family != model.FamilyIPv6 || v6Entries[0].IPAv6 != ip6A || v6Entries[0].TTLMs != 0 {
+		t.Fatalf("unexpected IPv6 conntrack entries: (%+v, %v)", v6Entries, err)
+	}
+	allEntries, err := eng.DebugListConntrack(0, 0, 0, 10)
+	if err != nil || len(allEntries) != 4 || allEntries[3].Family != model.FamilyIPv6 {
+		t.Fatalf("expected 3 IPv4 followed by 1 IPv6, got (%d, %v)", len(allEntries), err)
+	}
+	if _, err := eng.DebugListConntrack(0, 0, model.IpFamily(99), 10); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid family, got %v", err)
+	}
+}
+
+func TestIPv6DualStackRulesCrossFamilyReplaceAndRollback(t *testing.T) {
+	eng, maps, _ := newTestEngine(func(c *config.DaemonConfig) {
+		c.Addr6MapSize = 4
+	})
+	defer eng.Close()
+
+	ctx := context.Background()
+	if _, err := eng.AttachNic(ctx, 2, model.ModeBlacklist); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+
+	// ::/0 应拆成 ::/1 和 8000::/1 写入 addr6_id_map 并置位 mask6_bitmap[0] bit 0。
+	_, err := eng.BatchApplyRules(ctx, 2, []model.Rule{
+		{
+			RuleID: 1, Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+			Family: model.FamilyIPv6, PrefixLen: 0, Protocol: model.ProtoICMPv6,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("apply ::/0 ipv6 rule: %v", err)
+	}
+	if len(maps.addr6IDs) != 2 || len(maps.addrIDs) != 0 || maps.nicStates[2].Mask6Bitmap[0] != 1 {
+		t.Fatalf("unexpected v6 kernel state: addr6=%d addr4=%d bm6=%#v", len(maps.addr6IDs), len(maps.addrIDs), maps.nicStates[2].Mask6Bitmap)
+	}
+
+	// 同 Rule ID=1 从 IPv6 覆盖为 IPv4：应自动清理 addr6_id_map 并写入 addr_id_map，且 mask6_bitmap 归零。
+	_, err = eng.BatchApplyRules(ctx, 2, []model.Rule{
+		{
+			RuleID: 1, Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+			Family: model.FamilyIPv4, PeerIP: 0x0A000001, PrefixLen: 32, Protocol: model.ProtoTCP, DstPortStart: 443, DstPortEnd: 443,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("cross-family replace v6->v4: %v", err)
+	}
+	if len(maps.addr6IDs) != 0 || len(maps.addrIDs) != 1 || maps.nicStates[2].Mask6Bitmap != ([4]uint32{}) || maps.nicStates[2].MaskBitmap != (1<<31) {
+		t.Fatalf("unexpected state after v6->v4 replace: addr6=%d addr4=%d st=%#v", len(maps.addr6IDs), len(maps.addrIDs), maps.nicStates[2])
+	}
+
+	// 注入 addr6_id_map 写入失败，验证跨族覆盖 v4->v6 完整回滚。
+	maps.mu.Lock()
+	maps.failPutAddr6At = maps.putAddr6Calls + 1
+	maps.mu.Unlock()
+	var p6 [16]byte
+	p6[0], p6[1], p6[2], p6[3] = 0x20, 0x01, 0x0d, 0xb8
+	_, err = eng.BatchApplyRules(ctx, 2, []model.Rule{
+		{
+			RuleID: 1, Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+			Family: model.FamilyIPv6, PeerIPv6: p6, PrefixLen: 64, Protocol: model.ProtoTCP, DstPortStart: 80, DstPortEnd: 80,
+		},
+	}, nil)
+	if err == nil {
+		t.Fatal("expected injected PutAddr6ID failure")
+	}
+	if len(maps.addr6IDs) != 0 || len(maps.addrIDs) != 1 || maps.nicStates[2].MaskBitmap != (1<<31) {
+		t.Fatalf("rollback failed after v4->v6 failure: addr6=%d addr4=%d st=%#v", len(maps.addr6IDs), len(maps.addrIDs), maps.nicStates[2])
+	}
+
+	// 验证 addr6_id_map 容量超限保护（上限=4，写入 5 条不同 /64 应报 ErrResourceExhausted）。
+	maps.mu.Lock()
+	maps.failPutAddr6At = 0
+	maps.mu.Unlock()
+	var batch []model.Rule
+	for i := 0; i < 5; i++ {
+		var ip [16]byte
+		ip[0], ip[1], ip[2], ip[3], ip[7] = 0x20, 0x01, 0x0d, 0xb8, byte(i+1)
+		batch = append(batch, model.Rule{
+			RuleID: uint64(10 + i), Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+			Family: model.FamilyIPv6, PeerIPv6: ip, PrefixLen: 64, Protocol: model.ProtoUDP, DstPortStart: 53, DstPortEnd: 53,
+		})
+	}
+	if _, err := eng.BatchApplyRules(ctx, 2, batch, nil); !errors.Is(err, ErrResourceExhausted) {
+		t.Fatalf("expected ErrResourceExhausted for addr6_id_map overflow, got %v", err)
+	}
+
+	// 正常写入 1 条 IPv6 并验证 DebugListKernelRules 双栈还原与 IPv6 日志解码。
+	if _, err := eng.BatchApplyRules(ctx, 2, batch[:1], nil); err != nil {
+		t.Fatalf("apply single v6 rule: %v", err)
+	}
+	snap, err := eng.DebugListKernelRules(2)
+	if err != nil || len(snap.Entries) != 2 || snap.NicStates[0].Mask6Bitmap[1] != (1<<31) {
+		t.Fatalf("unexpected dual-stack debug snapshot: (%+v, %v)", snap, err)
+	}
+	if st, err := eng.GetStatus(ctx); err != nil || len(st.MapUsages) != 6 {
+		t.Fatalf("expected 6 core data maps in GetStatus, got (%+v, %v)", st.MapUsages, err)
+	}
+
+	// 验证 56B IPv6 BlockLogEvent 解码。
+	rawV6 := encodePerfEvent(t, bpf.BlockLogEvent{
+		TimestampNs: 888, Ifindex: 2, SrcPort: model.Htons(1111), DstPort: model.Htons(443),
+		SrcIP: batch[0].PeerIPv6, DstIP: p6, Proto: uint8(model.ProtoTCP),
+		Direction: bpf.DirIngress, Mode: bpf.ModeBlacklistTest, Reason: bpf.ReasonBlacklist, Family: bpf.FamilyIPv6,
+	})
+	ev, ok := decodeBlockLogSample(rawV6)
+	if !ok || ev.Family != model.FamilyIPv6 || ev.SrcIPv6 != batch[0].PeerIPv6 || ev.DstIPv6 != p6 {
+		t.Fatalf("unexpected decoded IPv6 log event: (%+v, %v)", ev, ok)
+	}
+
+	// 验证 GC 同时清理过期 IPv6 连接条目。
+	eng.nowMonotonic = func() uint64 { return uint64(2000 * 1e9) }
+	maps.mu.Lock()
+	maps.conntrack6[bpf.Conntrack6Key{Ifindex: 2, IpA: p6, IpB: batch[0].PeerIPv6, Proto: uint8(model.ProtoICMPv6)}] =
+		bpf.ConntrackVal{LastSeenNs: uint64(1900 * 1e9), Flags: bpf.CTFlagActive}
+	maps.mu.Unlock()
+	del, tot, err := eng.GCConntrackOnce()
+	if err != nil || del != 1 || tot != 1 || len(maps.conntrack6) != 0 {
+		t.Fatalf("GCConntrackOnce failed for v6: del=%d tot=%d err=%v left=%d", del, tot, err, len(maps.conntrack6))
+	}
+}
+
+func TestICMPTypeCodeCompileOverlapAndDebug(t *testing.T) {
+	eng, _, _ := newTestEngine()
+	defer eng.Close()
+
+	ctx := context.Background()
+	if _, err := eng.AttachNic(ctx, 2, model.ModeWhitelist); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+	_, err := eng.BatchApplyRules(ctx, 2, []model.Rule{
+		{
+			RuleID: 1, Ifindex: 2, ListType: model.ListWhitelist, Direction: model.DirIngress,
+			Family: model.FamilyIPv6, PrefixLen: 0, Protocol: model.ProtoICMPv6,
+			HasICMPType: true, ICMPType: 135,
+		},
+		{
+			RuleID: 2, Ifindex: 2, ListType: model.ListWhitelist, Direction: model.DirIngress,
+			Family: model.FamilyIPv6, PrefixLen: 0, Protocol: model.ProtoICMPv6,
+			HasICMPType: true, ICMPType: 3, HasICMPCode: true, ICMPCode: 1,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("BatchApplyRules icmpv6 type/code: %v", err)
+	}
+	snap, err := eng.DebugListKernelRules(2)
+	if err != nil || len(snap.Entries) != 4 {
+		t.Fatalf("expected 4 kernel entries (2x ::/1 for each rule), got (%+v, %v)", snap, err)
+	}
+	var gotType8, gotTC16 bool
+	for _, e := range snap.Entries {
+		if e.Protocol == model.ProtoICMPv6 && e.PortMasklen == 8 && e.DstPort == (135<<8) {
+			gotType8 = true
+		}
+		if e.Protocol == model.ProtoICMPv6 && e.PortMasklen == 16 && e.DstPort == ((3<<8)|1) {
+			gotTC16 = true
+		}
+	}
+	if !gotType8 || !gotTC16 {
+		t.Fatalf("missing expected ICMPv6 kernel prefixes: gotType8=%v gotTC16=%v entries=%+v", gotType8, gotTC16, snap.Entries)
 	}
 }

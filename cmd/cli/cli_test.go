@@ -51,6 +51,7 @@ type mockMapStore struct {
 	mu        sync.Mutex
 	nicStates map[uint32]bpf.NicStateVal
 	addrIDs   map[bpf.AddrIdKey]uint32
+	addr6IDs  map[bpf.Addr6IdKey]uint32
 	rules     map[bpf.RuleLpmKey]bpf.RuleLpmVal
 }
 
@@ -58,6 +59,7 @@ func newMockMapStore() *mockMapStore {
 	return &mockMapStore{
 		nicStates: make(map[uint32]bpf.NicStateVal),
 		addrIDs:   make(map[bpf.AddrIdKey]uint32),
+		addr6IDs:  make(map[bpf.Addr6IdKey]uint32),
 		rules:     make(map[bpf.RuleLpmKey]bpf.RuleLpmVal),
 	}
 }
@@ -131,6 +133,33 @@ func (m *mockMapStore) IterRules(fn func(bpf.RuleLpmKey, bpf.RuleLpmVal) bool) e
 func (m *mockMapStore) IterConntrack(func(bpf.ConntrackKey, bpf.ConntrackVal) bool) error { return nil }
 func (m *mockMapStore) DelConntrack(bpf.ConntrackKey) error                               { return nil }
 func (m *mockMapStore) CountConntrack() (uint64, error)                                   { return 0, nil }
+func (m *mockMapStore) PutAddr6ID(k bpf.Addr6IdKey, id uint32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addr6IDs[k] = id
+	return nil
+}
+func (m *mockMapStore) DelAddr6ID(k bpf.Addr6IdKey) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.addr6IDs, k)
+	return nil
+}
+func (m *mockMapStore) IterAddr6IDs(fn func(bpf.Addr6IdKey, uint32) bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, v := range m.addr6IDs {
+		if !fn(k, v) {
+			break
+		}
+	}
+	return nil
+}
+func (m *mockMapStore) IterConntrack6(func(bpf.Conntrack6Key, bpf.ConntrackVal) bool) error {
+	return nil
+}
+func (m *mockMapStore) DelConntrack6(bpf.Conntrack6Key) error { return nil }
+func (m *mockMapStore) CountConntrack6() (uint64, error)      { return 0, nil }
 
 type mockTC struct{}
 
@@ -386,18 +415,22 @@ func TestCLILogWatchGracefulCancel(t *testing.T) {
 	// 先注入一条阻断事件，验证格式与网卡名反查输出，随后取消上下文校验退出码 0。
 	go func() {
 		time.Sleep(80 * time.Millisecond)
+		var srcIP, dstIP [16]byte
+		binary.BigEndian.PutUint32(srcIP[:4], 0x0A000001)
+		binary.BigEndian.PutUint32(dstIP[:4], 0x0A000002)
 		var buf bytes.Buffer
 		_ = binary.Write(&buf, binary.NativeEndian, bpf.BlockLogEvent{
 			TimestampNs: 123456,
 			Ifindex:     5,
-			SrcIP:       model.HostU32ToNetU32(0x0A000001),
-			DstIP:       model.HostU32ToNetU32(0x0A000002),
 			SrcPort:     model.Htons(1234),
 			DstPort:     model.Htons(443),
+			SrcIP:       srcIP,
+			DstIP:       dstIP,
 			Proto:       6,
 			Direction:   bpf.DirIngress,
 			Mode:        bpf.ModeBlacklistTest,
 			Reason:      bpf.ReasonBlacklist,
+			Family:      bpf.FamilyIPv4,
 		})
 		perf.ch <- buf.Bytes()
 		time.Sleep(80 * time.Millisecond)
@@ -515,8 +548,12 @@ func TestCLIFormattingHelpersExitCodesAndEdgeBranches(t *testing.T) {
 		formatPortDisplay(uint32(model.ProtoUDP), 1000, 2000) != "1000-2000" {
 		t.Fatal("formatPortDisplay mismatch")
 	}
-	if formatEndpoint(uint32(model.ProtoTCP), 0x0A000001, 443) != "10.0.0.1:443" ||
-		formatEndpoint(uint32(model.ProtoGRE), 0x0A000002, 0) != "10.0.0.2" ||
+	v6Sample := make([]byte, 16)
+	v6Sample[0], v6Sample[1], v6Sample[2], v6Sample[3], v6Sample[15] = 0x20, 0x01, 0x0d, 0xb8, 0x01
+	if formatEndpoint(uint32(model.ProtoTCP), firewallv1.IpFamily_IP_FAMILY_IPV4, 0x0A000001, nil, 443) != "10.0.0.1:443" ||
+		formatEndpoint(uint32(model.ProtoGRE), firewallv1.IpFamily_IP_FAMILY_IPV4, 0x0A000002, nil, 0) != "10.0.0.2" ||
+		formatEndpoint(uint32(model.ProtoTCP), firewallv1.IpFamily_IP_FAMILY_IPV6, 0, v6Sample, 443) != "[2001:db8::1]:443" ||
+		formatEndpoint(uint32(model.ProtoICMPv6), firewallv1.IpFamily_IP_FAMILY_IPV6, 0, v6Sample, 0) != "2001:db8::1" ||
 		formatCTState(0) != "active" || formatCTState(1) != "closing" ||
 		formatTTLMs(0) != "expired" || formatTTLMs(-5) != "expired" ||
 		formatTTLMs(1500) != "1.5s" || formatDurationMs(45) != "45ms" {
@@ -573,5 +610,72 @@ func TestCLIFormattingHelpersExitCodesAndEdgeBranches(t *testing.T) {
 		if c != ExitSyntax {
 			t.Fatalf("args %v code=%d, want %d", args, c, ExitSyntax)
 		}
+	}
+}
+
+func TestCLIIPv6DualStackAndHelpWarnings(t *testing.T) {
+	sock, _, cleanup := startTestCLIDaemon(t)
+	defer cleanup()
+	ifaces := fakeIfaceResolver{
+		byName: map[string]uint32{"eth0": 5},
+		byIdx:  map[uint32]string{5: "eth0"},
+	}
+
+	// 校验 nic attach / nic mode / rule set 帮助信息中包含 ICMPv6/NDP 白名单提醒。
+	for _, helpArgs := range [][]string{
+		{"nic", "attach", "--help"},
+		{"nic", "mode", "--help"},
+		{"rule", "set", "--help"},
+	} {
+		out, _, code := runCLI(t, sock, ifaces, helpArgs...)
+		if code != ExitOK || !strings.Contains(out, "icmpv6") || !strings.Contains(out, "NDP") {
+			t.Fatalf("help %v missing ICMPv6/NDP warning: code=%d out=%q", helpArgs, code, out)
+		}
+	}
+
+	if _, _, code := runCLI(t, sock, ifaces, "nic", "attach", "--nic", "eth0", "--mode", "blacklist"); code != ExitOK {
+		t.Fatalf("attach failed: %d", code)
+	}
+	// IPv6 规则 + icmpv6 细粒度规则 + ::ffff: 映射地址规则
+	for _, args := range [][]string{
+		{"rule", "set", "--nic", "eth0", "--id", "1", "--list", "black", "--dir", "ingress", "--cidr", "2001:db8::/64", "--proto", "tcp", "--dport", "80-90"},
+		{"rule", "set", "--nic", "eth0", "--id", "2", "--list", "white", "--dir", "ingress", "--cidr", "::/0", "--proto", "icmpv6", "--icmp-type", "135"},
+		{"rule", "set", "--nic", "eth0", "--id", "3", "--list", "black", "--dir", "ingress", "--cidr", "::ffff:192.0.2.0/120", "--proto", "udp", "--dport", "53"},
+		{"rule", "set", "--nic", "eth0", "--id", "4", "--list", "white", "--dir", "ingress", "--cidr", "0.0.0.0/0", "--proto", "icmp", "--icmp-type", "0", "--icmp-code", "0"},
+	} {
+		if _, errOut, code := runCLI(t, sock, ifaces, args...); code != ExitOK {
+			t.Fatalf("cmd %v failed: code=%d err=%s", args, code, errOut)
+		}
+	}
+	out, _, code := runCLI(t, sock, ifaces, "rule", "list", "--nic", "eth0")
+	if code != ExitOK || !strings.Contains(out, "2001:db8::/64") || !strings.Contains(out, "icmpv6") || !strings.Contains(out, "type=135") || !strings.Contains(out, "type=0,code=0") || !strings.Contains(out, "192.0.2.0/24") {
+		t.Fatalf("unexpected dual-stack rule list: code=%d out=%q", code, out)
+	}
+	out, _, code = runCLI(t, sock, ifaces, "debug", "kernel-rules", "--nic", "eth0")
+	if code != ExitOK || !strings.Contains(out, "IPV6_MASKS") || !strings.Contains(out, "/64") || !strings.Contains(out, "/1") || !strings.Contains(out, "type=135/8") || !strings.Contains(out, "type=0,code=0/16") {
+		t.Fatalf("unexpected dual-stack debug kernel-rules: code=%d out=%q", code, out)
+	}
+	// 非法 ICMP Type/Code 参数组合必须返回退出码 2。
+	for _, badArgs := range [][]string{
+		{"rule", "set", "--nic", "eth0", "--id", "10", "--list", "black", "--dir", "ingress", "--cidr", "::/0", "--proto", "tcp", "--dport", "80", "--icmp-type", "135"},
+		{"rule", "set", "--nic", "eth0", "--id", "11", "--list", "black", "--dir", "ingress", "--cidr", "::/0", "--proto", "icmpv6", "--icmp-code", "0"},
+		{"rule", "set", "--nic", "eth0", "--id", "12", "--list", "black", "--dir", "ingress", "--cidr", "::/0", "--proto", "icmpv6", "--icmp-type", "256"},
+		{"rule", "set", "--nic", "eth0", "--id", "13", "--list", "black", "--dir", "ingress", "--cidr", "::/0", "--proto", "icmpv6", "--dport", "80", "--icmp-type", "135"},
+	} {
+		if _, _, code := runCLI(t, sock, ifaces, badArgs...); code != ExitSyntax {
+			t.Fatalf("badArgs %v got exit code %d, want %d", badArgs, code, ExitSyntax)
+		}
+	}
+	if out, _, code = runCLI(t, sock, ifaces, "debug", "conntrack"); code != ExitOK || !strings.Contains(out, "conntrack_map / conntrack6_map") {
+		t.Fatalf("debug conntrack dual-stack empty msg unexpected: code=%d out=%q", code, out)
+	}
+	if out, _, code = runCLI(t, sock, ifaces, "debug", "conntrack", "--family", "v4"); code != ExitOK || !strings.Contains(out, "conntrack_map 无匹配连接条目") {
+		t.Fatalf("debug conntrack --family v4 empty msg unexpected: code=%d out=%q", code, out)
+	}
+	if out, _, code = runCLI(t, sock, ifaces, "debug", "conntrack", "--family", "v6"); code != ExitOK || !strings.Contains(out, "conntrack6_map 无匹配连接条目") {
+		t.Fatalf("debug conntrack --family v6 failed: code=%d out=%q", code, out)
+	}
+	if _, _, code := runCLI(t, sock, ifaces, "debug", "conntrack", "--family", "v99"); code != ExitSyntax {
+		t.Fatalf("expected syntax error for invalid --family, got %d", code)
 	}
 }

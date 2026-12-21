@@ -16,7 +16,8 @@ func TestLoadDaemonConfigDefaultsAndPrecedence(t *testing.T) {
 		t.Fatalf("defaults load failed: %v", err)
 	}
 	if cfg.SocketPath != DefaultSocketPath || cfg.SocketMode != 0o600 ||
-		cfg.LogFormat != "text" || cfg.TCPriority != 1 || cfg.CTGCInterval != 30*time.Second || cfg.DropExcessVlan {
+		cfg.LogFormat != "text" || cfg.TCPriority != 1 || cfg.CTGCInterval != 30*time.Second ||
+		cfg.CT6MapSize != 262144 || cfg.Addr6MapSize != 1048576 || cfg.DropExcessVlan {
 		t.Fatalf("unexpected default config: %+v", cfg)
 	}
 
@@ -31,6 +32,8 @@ func TestLoadDaemonConfigDefaultsAndPrecedence(t *testing.T) {
 		"EFD_TC_PRIORITY":      "10",
 		"EFD_CT_GC_INTERVAL":   "45s",
 		"EFD_NIC_MAP_SIZE":     "512",
+		"EFD_CT6_MAP_SIZE":     "4096",
+		"EFD_ADDR6_MAP_SIZE":   "8192",
 		"EFD_TCP_TIMEOUT":      "10m",
 		"EFD_DROP_EXCESS_VLAN": "true",
 	}
@@ -57,7 +60,8 @@ func TestLoadDaemonConfigDefaultsAndPrecedence(t *testing.T) {
 	if cfg.LogMaxSizeMB != 50 || cfg.LogMaxBackups != 3 || cfg.LogMaxAgeDays != 7 {
 		t.Fatalf("unexpected log rotation config: %+v", cfg)
 	}
-	if cfg.TCPriority != 20 || cfg.CTGCInterval != 45*time.Second || cfg.NicMapSize != 512 || cfg.TCPTimeout != 10*time.Minute || !cfg.DropExcessVlan {
+	if cfg.TCPriority != 20 || cfg.CTGCInterval != 45*time.Second || cfg.NicMapSize != 512 ||
+		cfg.CT6MapSize != 4096 || cfg.Addr6MapSize != 8192 || cfg.TCPTimeout != 10*time.Minute || !cfg.DropExcessVlan {
 		t.Fatalf("unexpected overrides: %+v", cfg)
 	}
 	cfgFalse, err := LoadDaemonConfig([]string{"--drop-excess-vlan=false"}, getenv, nil)
@@ -70,7 +74,9 @@ func TestToBPFOptionsAndHelpOutput(t *testing.T) {
 	cfg := DefaultDaemonConfig()
 	cfg.NicMapSize = 111
 	cfg.CTMapSize = 222
+	cfg.CT6MapSize = 223
 	cfg.AddrMapSize = 333
+	cfg.Addr6MapSize = 334
 	cfg.RuleMapSize = 444
 	cfg.TCPTimeout = 12 * time.Second
 	cfg.TCPCloseTimeout = 3 * time.Second
@@ -79,7 +85,8 @@ func TestToBPFOptionsAndHelpOutput(t *testing.T) {
 	cfg.DropExcessVlan = true
 
 	opts := cfg.ToBPFOptions()
-	if opts.NicMapSize != 111 || opts.CTMapSize != 222 || opts.AddrMapSize != 333 || opts.RuleMapSize != 444 {
+	if opts.NicMapSize != 111 || opts.CTMapSize != 222 || opts.CT6MapSize != 223 ||
+		opts.AddrMapSize != 333 || opts.Addr6MapSize != 334 || opts.RuleMapSize != 444 {
 		t.Fatalf("unexpected map sizes in ToBPFOptions: %+v", opts)
 	}
 	if opts.TCPTimeout != 12*time.Second || opts.TCPCloseTimeout != 3*time.Second ||
@@ -111,7 +118,9 @@ func TestLoadDaemonConfigValidationErrors(t *testing.T) {
 		{name: "zero socket mode", args: []string{"--socket-mode", "0"}},
 		{name: "zero nic map size", args: []string{"--nic-map-size", "0"}},
 		{name: "zero ct map size", args: []string{"--ct-map-size", "0"}},
+		{name: "zero ct6 map size", args: []string{"--ct6-map-size", "0"}},
 		{name: "zero addr map size", args: []string{"--addr-map-size", "0"}},
+		{name: "zero addr6 map size", args: []string{"--addr6-map-size", "0"}},
 		{name: "zero rule map size", args: []string{"--rule-map-size", "0"}},
 		{name: "negative gc interval", args: []string{"--ct-gc-interval", "-1s"}},
 		{name: "empty socket", args: []string{"--socket", "   "}},
@@ -127,7 +136,9 @@ func TestLoadDaemonConfigValidationErrors(t *testing.T) {
 		{name: "bad env write lock timeout", env: map[string]string{"EFD_WRITE_LOCK_TIMEOUT": "bad"}},
 		{name: "bad env nic map size", env: map[string]string{"EFD_NIC_MAP_SIZE": "-1"}},
 		{name: "bad env ct map size", env: map[string]string{"EFD_CT_MAP_SIZE": "abc"}},
+		{name: "bad env ct6 map size", env: map[string]string{"EFD_CT6_MAP_SIZE": "abc"}},
 		{name: "bad env addr map size", env: map[string]string{"EFD_ADDR_MAP_SIZE": "abc"}},
+		{name: "bad env addr6 map size", env: map[string]string{"EFD_ADDR6_MAP_SIZE": "abc"}},
 		{name: "bad env rule map size", env: map[string]string{"EFD_RULE_MAP_SIZE": "abc"}},
 		{name: "bad env tcp timeout", env: map[string]string{"EFD_TCP_TIMEOUT": "invalid"}},
 		{name: "bad env tcp close timeout", env: map[string]string{"EFD_TCP_CLOSE_TIMEOUT": "invalid"}},
@@ -165,7 +176,9 @@ func TestDaemonConfigValidateDirectBoundaries(t *testing.T) {
 		{name: "write lock timeout <= 0", mutate: func(c *DaemonConfig) { c.WriteLockTimeout = -time.Second }},
 		{name: "nic map size 0", mutate: func(c *DaemonConfig) { c.NicMapSize = 0 }},
 		{name: "ct map size 0", mutate: func(c *DaemonConfig) { c.CTMapSize = 0 }},
+		{name: "ct6 map size 0", mutate: func(c *DaemonConfig) { c.CT6MapSize = 0 }},
 		{name: "addr map size 0", mutate: func(c *DaemonConfig) { c.AddrMapSize = 0 }},
+		{name: "addr6 map size 0", mutate: func(c *DaemonConfig) { c.Addr6MapSize = 0 }},
 		{name: "rule map size 0", mutate: func(c *DaemonConfig) { c.RuleMapSize = 0 }},
 		{name: "tcp timeout <= 0", mutate: func(c *DaemonConfig) { c.TCPTimeout = 0 }},
 		{name: "tcp close timeout <= 0", mutate: func(c *DaemonConfig) { c.TCPCloseTimeout = 0 }},

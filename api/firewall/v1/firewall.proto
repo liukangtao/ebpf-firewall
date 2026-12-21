@@ -33,7 +33,7 @@ service FirewallService {
   // DebugListKernelRules 调试接口：直读内核 eBPF Map 状态与拆编后的实际规则条目。
   rpc DebugListKernelRules(DebugListKernelRulesRequest) returns (stream DebugListKernelRulesResponse);
 
-  // DebugListConntrack 调试接口：直读内核 conntrack_map 归一化连接条目（支持按网卡、协议及上限提前停扫）。
+  // DebugListConntrack 调试接口：直读内核 conntrack_map / conntrack6_map 归一化连接条目（支持按网卡、协议、地址族及上限提前停扫）。
   rpc DebugListConntrack(DebugListConntrackRequest) returns (stream DebugListConntrackResponse);
 }
 
@@ -66,20 +66,38 @@ enum BlockReason {
   BLOCK_REASON_MALFORMED = 4;
 }
 
+// IpFamily 标识规则、事件与调试条目所属 IP 地址族。
+// 保留 0（UNSPECIFIED）兼容仅填写 fixed32 字段的旧 IPv4 客户端。
+enum IpFamily {
+  IP_FAMILY_UNSPECIFIED = 0;
+  IP_FAMILY_IPV4 = 1;
+  IP_FAMILY_IPV6 = 2;
+}
+
 // Rule 表示守护进程持有的原始控制面防火墙规则。
 message Rule {
   uint64 rule_id = 1;
   uint32 ifindex = 2;
   ListType list_type = 3;
   Direction direction = 4;
-  // peer_ip 为 32 位大端无符号整数（如 10.0.0.1 对应 0x0A000001）。
+  // peer_ip 为 32 位大端无符号整数（如 10.0.0.1 对应 0x0A000001）；IPv6 规则置 0。
   fixed32 peer_ip = 5;
+  // prefixlen 为掩码长度（IPv4: 0~32，IPv6: 0~128）。
   uint32 prefixlen = 6;
-  // protocol 为标准 IANA IPv4 协议号（1~255，如 6=TCP、17=UDP、1=ICMP、132=SCTP、47=GRE）。
+  // protocol 为标准 IANA 协议号（1~255，如 6=TCP、17=UDP、1=ICMP、58=ICMPv6、132=SCTP、47=GRE）。
   // 协议名称展示由 CLI 或外部调用方负责翻译；无端口协议忽略目的端口字段。
   uint32 protocol = 7;
   uint32 dst_port_start = 8;
   uint32 dst_port_end = 9;
+  // family 为可选地址族；UNSPECIFIED 且未传 peer_ip_v6 时按 IPv4 处理。
+  IpFamily family = 10;
+  // peer_ip_v6 为 16 字节大端网络序 IPv6 地址；IPv6 规则必须显式传满 16 字节（含 ::/0）。
+  // 合法 IPv4 映射网段（单地址或前 96 位匹配 ::ffff:0:0/96 且 prefixlen>=96）将无损规范化为 IPv4。
+  bytes peer_ip_v6 = 11;
+  // icmp_type 为可选 ICMP/ICMPv6 Type（0~255）；仅当 protocol 为 1(ICMP) 或 58(ICMPv6) 时允许设置，不设置表示匹配全部 Type/Code。
+  optional uint32 icmp_type = 12;
+  // icmp_code 为可选 ICMP/ICMPv6 Code（0~255）；仅当同时设置 icmp_type 时允许指定。
+  optional uint32 icmp_code = 13;
 }
 
 message NicInfo {
@@ -179,12 +197,15 @@ message BlockLogEvent {
   Direction direction = 3;
   NicMode mode = 4;
   BlockReason reason = 5;
-  // protocol 为标准 IANA IPv4 协议号（0 表示 IP 头未解析出的早期畸形包）。
+  // protocol 为标准 IANA 协议号（IPv6 分片头统一填 44；0 表示未解析出 L4 协议的早期畸形包）。
   uint32 protocol = 6;
   fixed32 src_ip = 7;
   fixed32 dst_ip = 8;
   uint32 src_port = 9;
   uint32 dst_port = 10;
+  IpFamily family = 11;
+  bytes src_ip_v6 = 12;
+  bytes dst_ip_v6 = 13;
 }
 
 message DebugListKernelRulesRequest {
@@ -194,21 +215,27 @@ message DebugListKernelRulesRequest {
 message KernelNicState {
   uint32 ifindex = 1;
   NicMode mode = 2;
+  // mask_bitmap 为 IPv4 掩码位图，bit (masklen-1) 对应 /masklen（bit 0=/1 … bit 31=/32）。
   uint32 mask_bitmap = 3;
+  // ipv6_mask_bitmap 固定 4 个 uint32，对齐内核 mask6_bitmap[4]（[0]=/1~/32 … [3]=/97~/128，每段 bit 0 为最小掩码、bit 31 为最大掩码）。
+  repeated uint32 ipv6_mask_bitmap = 4;
 }
 
 message KernelRuleEntry {
   uint32 ifindex = 1;
   ListType list_type = 2;
   Direction direction = 3;
-  // protocol 为标准 IANA IPv4 协议号（1~255）。
+  // protocol 为标准 IANA 协议号（1~255）。
   uint32 protocol = 4;
   uint32 addr_id = 5;
   fixed32 peer_ip = 6;
   uint32 ip_masklen = 7;
+  // 对于 ICMP(1)/ICMPv6(58)，dst_port 复用为 (icmp_type<<8)|icmp_code，port_masklen 取 0(全部)/8(仅 Type)/16(Type+Code)。
   uint32 dst_port = 8;
   uint32 port_masklen = 9;
   uint64 hit_count = 10;
+  IpFamily family = 11;
+  bytes peer_ip_v6 = 12;
 }
 
 message DebugListKernelRulesResponse {
@@ -219,10 +246,12 @@ message DebugListKernelRulesResponse {
 message DebugListConntrackRequest {
   // ifindex 为 0 表示查看全部网卡，非 0 表示仅查看指定已挂载网卡。
   uint32 ifindex = 1;
-  // protocol 为 0 表示不过滤，1~255 表示按标准 IANA IPv4 协议号过滤。
+  // protocol 为 0 表示不过滤，1~255 表示按标准 IANA 协议号过滤。
   uint32 protocol = 2;
   // limit 为 0 表示不限制；非 0 时服务端最多收集 limit+1 条以提前停扫并探测截断。
   uint32 limit = 3;
+  // family 为 UNSPECIFIED 时先扫 conntrack_map，未满 limit 再扫 conntrack6_map。
+  IpFamily family = 4;
 }
 
 message ConntrackEntry {
@@ -236,6 +265,9 @@ message ConntrackEntry {
   uint32 flags = 8;
   int64 idle_ms = 9;
   int64 ttl_ms = 10;
+  IpFamily family = 11;
+  bytes ip_a_v6 = 12;
+  bytes ip_b_v6 = 13;
 }
 
 message DebugListConntrackResponse {

@@ -13,10 +13,28 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type firewallAddr6IdKey struct {
+	_       structs.HostLayout
+	Ip      [16]uint8
+	Masklen uint8
+	Pad     [3]uint8
+}
+
 type firewallAddrIdKey struct {
 	_       structs.HostLayout
 	Ip      uint32
 	Masklen uint8
+	Pad     [3]uint8
+}
+
+type firewallConntrack6Key struct {
+	_       structs.HostLayout
+	Ifindex uint32
+	IpA     [16]uint8
+	IpB     [16]uint8
+	PortA   uint16
+	PortB   uint16
+	Proto   uint8
 	Pad     [3]uint8
 }
 
@@ -39,10 +57,11 @@ type firewallConntrackVal struct {
 }
 
 type firewallNicStateVal struct {
-	_          structs.HostLayout
-	Mode       uint8
-	Pad        [3]uint8
-	MaskBitmap uint32
+	_           structs.HostLayout
+	Mode        uint8
+	Pad         [3]uint8
+	MaskBitmap  uint32
+	Mask6Bitmap [4]uint32
 }
 
 type firewallRuleLpmKey struct {
@@ -64,8 +83,10 @@ type firewallRuleLpmVal struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	firewallMapAddr6IdMap           = "addr6_id_map"
 	firewallMapAddrIdMap            = "addr_id_map"
 	firewallMapBlockLogEvents       = "block_log_events"
+	firewallMapConntrack6Map        = "conntrack6_map"
 	firewallMapConntrackMap         = "conntrack_map"
 	firewallMapNicStateMap          = "nic_state_map"
 	firewallMapRuleLpmMap           = "rule_lpm_map"
@@ -128,8 +149,10 @@ type firewallProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type firewallMapSpecs struct {
+	Addr6IdMap     *ebpf.MapSpec `ebpf:"addr6_id_map"`
 	AddrIdMap      *ebpf.MapSpec `ebpf:"addr_id_map"`
 	BlockLogEvents *ebpf.MapSpec `ebpf:"block_log_events"`
+	Conntrack6Map  *ebpf.MapSpec `ebpf:"conntrack6_map"`
 	ConntrackMap   *ebpf.MapSpec `ebpf:"conntrack_map"`
 	NicStateMap    *ebpf.MapSpec `ebpf:"nic_state_map"`
 	RuleLpmMap     *ebpf.MapSpec `ebpf:"rule_lpm_map"`
@@ -166,8 +189,10 @@ func (o *firewallObjects) Close() error {
 //
 // It can be passed to loadFirewallObjects or ebpf.CollectionSpec.LoadAndAssign.
 type firewallMaps struct {
+	Addr6IdMap     *ebpf.Map `ebpf:"addr6_id_map"`
 	AddrIdMap      *ebpf.Map `ebpf:"addr_id_map"`
 	BlockLogEvents *ebpf.Map `ebpf:"block_log_events"`
+	Conntrack6Map  *ebpf.Map `ebpf:"conntrack6_map"`
 	ConntrackMap   *ebpf.Map `ebpf:"conntrack_map"`
 	NicStateMap    *ebpf.Map `ebpf:"nic_state_map"`
 	RuleLpmMap     *ebpf.Map `ebpf:"rule_lpm_map"`
@@ -175,8 +200,10 @@ type firewallMaps struct {
 
 func (m *firewallMaps) Close() error {
 	return _FirewallClose(
+		m.Addr6IdMap,
 		m.AddrIdMap,
 		m.BlockLogEvents,
+		m.Conntrack6Map,
 		m.ConntrackMap,
 		m.NicStateMap,
 		m.RuleLpmMap,
