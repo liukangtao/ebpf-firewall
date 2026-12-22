@@ -100,16 +100,25 @@ func TestEmbeddedSpecAndStructLayouts(t *testing.T) {
 		t.Fatal("BlockLogEvent field offsets mismatch C struct block_log_event")
 	}
 
+	var defaultWlHit uint32
+	if err := specs.CfgEnableWlHitCount.Get(&defaultWlHit); err != nil {
+		t.Fatalf("read default CfgEnableWlHitCount failed: %v", err)
+	}
+	if defaultWlHit != 0 {
+		t.Fatalf("default CfgEnableWlHitCount = %d, want 0", defaultWlHit)
+	}
+
 	// 验证 Options 覆写逻辑正确修改 CollectionSpec 参数。
 	if err := applyOptions(spec, Options{
-		NicMapSize:     64,
-		CTMapSize:      1024,
-		CT6MapSize:     512,
-		AddrMapSize:    2048,
-		Addr6MapSize:   4096,
-		RuleMapSize:    8192,
-		TCPTimeout:     120 * time.Second,
-		DropExcessVlan: true,
+		NicMapSize:       64,
+		CTMapSize:        1024,
+		CT6MapSize:       512,
+		AddrMapSize:      2048,
+		Addr6MapSize:     4096,
+		RuleMapSize:      8192,
+		TCPTimeout:       120 * time.Second,
+		DropExcessVlan:   true,
+		EnableWlHitCount: true,
 	}); err != nil {
 		t.Fatalf("applyOptions failed: %v", err)
 	}
@@ -134,5 +143,12 @@ func TestEmbeddedSpecAndStructLayouts(t *testing.T) {
 	}
 	if dropExcess != 1 {
 		t.Fatalf("CfgDropExcessVlan = %d, want 1", dropExcess)
+	}
+	var wlHitCount uint32
+	if err := specs.CfgEnableWlHitCount.Get(&wlHitCount); err != nil {
+		t.Fatalf("read CfgEnableWlHitCount failed: %v", err)
+	}
+	if wlHitCount != 1 {
+		t.Fatalf("CfgEnableWlHitCount = %d, want 1", wlHitCount)
 	}
 }

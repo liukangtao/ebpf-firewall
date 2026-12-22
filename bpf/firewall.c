@@ -26,6 +26,8 @@ volatile const __u64 cfg_udp_timeout_ns       = 60ULL * 1000000000ULL;
 volatile const __u64 cfg_icmp_timeout_ns      = 15ULL * 1000000000ULL;
 /* 剥离 2 层 VLAN 后仍为 802.1Q/802.1AD 时的动作：0=放行（默认），非 0=按畸形包处理（正式丢弃/测试记日志）。 */
 volatile const __u32 cfg_drop_excess_vlan     = 0;
+/* 是否启用白名单命中二次查表补记 hit_count：0=关闭（默认，消除热路径二次 LPM 查找），非 0=开启（调试/测试用）。 */
+volatile const __u32 cfg_enable_wl_hit_count  = 0;
 
 /* 1. nic_state_map：以系统 ifindex 为键合并存储运行模式与双栈掩码位图（24B） */
 struct {
@@ -397,6 +399,9 @@ static __noinline int parse_ipv6_slow(
 	__u32 rem_len = (payload_len != 0) ? ((__u32)payload_len - ext_consumed) : 0;
 
 	if (nexthdr == IPPROTO_TCP) {
+		if (payload_len != 0 && rem_len < sizeof(struct tcphdr)) {
+			return PARSE_MALFORMED;
+		}
 		if (skb_len < sizeof(struct tcphdr) || off > skb_len - sizeof(struct tcphdr)) {
 			return PARSE_MALFORMED;
 		}
@@ -407,7 +412,7 @@ static __noinline int parse_ipv6_slow(
 		if (tcp.doff < 5) {
 			return PARSE_MALFORMED;
 		}
-		if (rem_len != 0 && (__u32)tcp.doff * 4U > rem_len) {
+		if (payload_len != 0 && (__u32)tcp.doff * 4U > rem_len) {
 			return PARSE_MALFORMED;
 		}
 		ctx->src_port    = tcp.source;
@@ -415,6 +420,9 @@ static __noinline int parse_ipv6_slow(
 		ctx->rule_l4_key = tcp.dest;
 		ctx->tcp_closing = (tcp.fin || tcp.rst) ? 1 : 0;
 	} else if (nexthdr == IPPROTO_UDP) {
+		if (payload_len != 0 && rem_len < sizeof(struct udphdr)) {
+			return PARSE_MALFORMED;
+		}
 		if (skb_len < sizeof(struct udphdr) || off > skb_len - sizeof(struct udphdr)) {
 			return PARSE_MALFORMED;
 		}
@@ -423,13 +431,16 @@ static __noinline int parse_ipv6_slow(
 			return PARSE_MALFORMED;
 		}
 		__u16 udp_len = bpf_ntohs(udp.len);
-		if (udp_len != 0 && (udp_len < sizeof(udp) || (rem_len != 0 && (__u32)udp_len > rem_len))) {
+		if (udp_len != 0 && (udp_len < sizeof(udp) || (payload_len != 0 && (__u32)udp_len > rem_len))) {
 			return PARSE_MALFORMED;
 		}
 		ctx->src_port    = udp.source;
 		ctx->dst_port    = udp.dest;
 		ctx->rule_l4_key = udp.dest;
 	} else if (nexthdr == IPPROTO_SCTP || nexthdr == IPPROTO_DCCP_UAPI) {
+		if (payload_len != 0 && rem_len < 12U) {
+			return PARSE_MALFORMED;
+		}
 		if (skb_len < 12U || off > skb_len - 12U) {
 			return PARSE_MALFORMED;
 		}
@@ -441,6 +452,9 @@ static __noinline int parse_ipv6_slow(
 		ctx->dst_port    = ph.dest;
 		ctx->rule_l4_key = ph.dest;
 	} else if (nexthdr == IPPROTO_UDPLITE_UAPI) {
+		if (payload_len != 0 && rem_len < 8U) {
+			return PARSE_MALFORMED;
+		}
 		if (skb_len < 8U || off > skb_len - 8U) {
 			return PARSE_MALFORMED;
 		}
@@ -452,6 +466,9 @@ static __noinline int parse_ipv6_slow(
 		ctx->dst_port    = ph.dest;
 		ctx->rule_l4_key = ph.dest;
 	} else if (nexthdr == IPPROTO_ICMPV6_UAPI) {
+		if (payload_len != 0 && rem_len < 8U) {
+			return PARSE_MALFORMED;
+		}
 		if (skb_len < 8U || off > skb_len - 8U) {
 			return PARSE_MALFORMED;
 		}
@@ -517,6 +534,9 @@ static __always_inline int parse_ipv6_headers(
 	ctx->rule_l4_key = 0;
 
 	if (nexthdr == IPPROTO_TCP) {
+		if (payload_len != 0 && (__u32)payload_len < sizeof(struct tcphdr)) {
+			return PARSE_MALFORMED;
+		}
 		struct tcphdr *tcp = l4;
 		if ((void *)(tcp + 1) > data_end) {
 			return PARSE_NEED_PULL;
@@ -532,6 +552,9 @@ static __always_inline int parse_ipv6_headers(
 		ctx->rule_l4_key = tcp->dest;
 		ctx->tcp_closing = (tcp->fin || tcp->rst) ? 1 : 0;
 	} else if (nexthdr == IPPROTO_UDP) {
+		if (payload_len != 0 && (__u32)payload_len < sizeof(struct udphdr)) {
+			return PARSE_MALFORMED;
+		}
 		struct udphdr *udp = l4;
 		if ((void *)(udp + 1) > data_end) {
 			return PARSE_NEED_PULL;
@@ -544,6 +567,9 @@ static __always_inline int parse_ipv6_headers(
 		ctx->dst_port    = udp->dest;
 		ctx->rule_l4_key = udp->dest;
 	} else if (nexthdr == IPPROTO_SCTP || nexthdr == IPPROTO_DCCP_UAPI) {
+		if (payload_len != 0 && (__u32)payload_len < 12U) {
+			return PARSE_MALFORMED;
+		}
 		if (l4 + 12 > data_end) {
 			return PARSE_NEED_PULL;
 		}
@@ -552,6 +578,9 @@ static __always_inline int parse_ipv6_headers(
 		ctx->dst_port    = ph->dest;
 		ctx->rule_l4_key = ph->dest;
 	} else if (nexthdr == IPPROTO_UDPLITE_UAPI) {
+		if (payload_len != 0 && (__u32)payload_len < 8U) {
+			return PARSE_MALFORMED;
+		}
 		if (l4 + 8 > data_end) {
 			return PARSE_NEED_PULL;
 		}
@@ -560,6 +589,9 @@ static __always_inline int parse_ipv6_headers(
 		ctx->dst_port    = ph->dest;
 		ctx->rule_l4_key = ph->dest;
 	} else if (nexthdr == IPPROTO_ICMPV6_UAPI) {
+		if (payload_len != 0 && (__u32)payload_len < 8U) {
+			return PARSE_MALFORMED;
+		}
 		if (l4 + 8 > data_end) {
 			return PARSE_NEED_PULL;
 		}
@@ -645,16 +677,20 @@ static __always_inline int parse_packet_headers(struct __sk_buff *skb, struct pk
 	if (ip_hdr_len < sizeof(*ip) || ip_hdr_len > 60) {
 		return PARSE_MALFORMED;
 	}
+	ctx->src_ip  = ip->saddr;
+	ctx->dst_ip  = ip->daddr;
+	ctx->peer_ip = (ctx->dir == DIR_INGRESS) ? ip->saddr : ip->daddr;
+	ctx->proto   = ip->protocol;
+
+	if ((void *)ip + ip_hdr_len > data_end) {
+		return PARSE_NEED_PULL;
+	}
 	__u16 ip_tot_len = bpf_ntohs(ip->tot_len);
 	/* 兼容 GSO/TSO 卸载路径下未分段报文 tot_len 可能为 0 的情况。 */
 	if (ip_tot_len != 0 && ip_tot_len < ip_hdr_len) {
 		return PARSE_MALFORMED;
 	}
-
-	ctx->src_ip  = ip->saddr;
-	ctx->dst_ip  = ip->daddr;
-	ctx->peer_ip = (ctx->dir == DIR_INGRESS) ? ip->saddr : ip->daddr;
-	ctx->proto   = ip->protocol;
+	__u32 rem_len = (ip_tot_len != 0) ? ((__u32)ip_tot_len - ip_hdr_len) : 0;
 
 	if (ip->frag_off & bpf_htons(IP_MF_OFFSET_MASK)) {
 		return PARSE_FRAGMENT;
@@ -666,6 +702,9 @@ static __always_inline int parse_packet_headers(struct __sk_buff *skb, struct pk
 	ctx->rule_l4_key = 0;
 
 	if (ctx->proto == IPPROTO_TCP) {
+		if (ip_tot_len != 0 && rem_len < sizeof(struct tcphdr)) {
+			return PARSE_MALFORMED;
+		}
 		struct tcphdr *tcp = l4;
 		if ((void *)(tcp + 1) > data_end) {
 			return PARSE_NEED_PULL;
@@ -673,7 +712,7 @@ static __always_inline int parse_packet_headers(struct __sk_buff *skb, struct pk
 		if (tcp->doff < 5) {
 			return PARSE_MALFORMED;
 		}
-		if (ip_tot_len != 0 && (__u32)tcp->doff * 4 > (__u32)ip_tot_len - ip_hdr_len) {
+		if (ip_tot_len != 0 && (__u32)tcp->doff * 4 > rem_len) {
 			return PARSE_MALFORMED;
 		}
 		ctx->src_port    = tcp->source;
@@ -681,13 +720,16 @@ static __always_inline int parse_packet_headers(struct __sk_buff *skb, struct pk
 		ctx->rule_l4_key = tcp->dest;
 		ctx->tcp_closing = (tcp->fin || tcp->rst) ? 1 : 0;
 	} else if (ctx->proto == IPPROTO_UDP) {
+		if (ip_tot_len != 0 && rem_len < sizeof(struct udphdr)) {
+			return PARSE_MALFORMED;
+		}
 		struct udphdr *udp = l4;
 		if ((void *)(udp + 1) > data_end) {
 			return PARSE_NEED_PULL;
 		}
 		__u16 udp_len = bpf_ntohs(udp->len);
 		/* 兼容 UFO/UDP GSO 卸载路径下 udp->len 可能为 0 的情况。 */
-		if (udp_len != 0 && (udp_len < sizeof(*udp) || (ip_tot_len != 0 && udp_len > ip_tot_len - ip_hdr_len))) {
+		if (udp_len != 0 && (udp_len < sizeof(*udp) || (ip_tot_len != 0 && (__u32)udp_len > rem_len))) {
 			return PARSE_MALFORMED;
 		}
 		ctx->src_port    = udp->source;
@@ -695,6 +737,9 @@ static __always_inline int parse_packet_headers(struct __sk_buff *skb, struct pk
 		ctx->rule_l4_key = udp->dest;
 	} else if (ctx->proto == IPPROTO_SCTP || ctx->proto == IPPROTO_DCCP_UAPI) {
 		/* SCTP 与 DCCP 最小公共头为 12 字节，前 4 字节为源/目的端口。 */
+		if (ip_tot_len != 0 && rem_len < 12U) {
+			return PARSE_MALFORMED;
+		}
 		if (l4 + 12 > data_end) {
 			return PARSE_NEED_PULL;
 		}
@@ -704,6 +749,9 @@ static __always_inline int parse_packet_headers(struct __sk_buff *skb, struct pk
 		ctx->rule_l4_key = ph->dest;
 	} else if (ctx->proto == IPPROTO_UDPLITE_UAPI) {
 		/* UDPLite 头部至少 8 字节，偏移 4~5 为校验覆盖长度而非包总长，不做 udp_len 上限校验。 */
+		if (ip_tot_len != 0 && rem_len < 8U) {
+			return PARSE_MALFORMED;
+		}
 		if (l4 + 8 > data_end) {
 			return PARSE_NEED_PULL;
 		}
@@ -712,6 +760,9 @@ static __always_inline int parse_packet_headers(struct __sk_buff *skb, struct pk
 		ctx->dst_port    = ph->dest;
 		ctx->rule_l4_key = ph->dest;
 	} else if (ctx->proto == IPPROTO_ICMP) {
+		if (ip_tot_len != 0 && rem_len < sizeof(struct icmphdr)) {
+			return PARSE_MALFORMED;
+		}
 		struct icmphdr *icmp = l4;
 		if ((void *)(icmp + 1) > data_end) {
 			return PARSE_NEED_PULL;
@@ -919,18 +970,25 @@ static __always_inline int process_packet(struct __sk_buff *skb, __u8 dir)
 		}
 	}
 
+	/*
+	 * 白名单计数延迟补记（默认关闭，通过 cfg_enable_wl_hit_count / --enable-wl-hit-count 开启）：
+	 * 避免扫描子函数提前累加（防止同时命中黑名单时误记）或跨 __noinline 返回 Map 指针。
+	 * 若规则恰在扫描与补查之间被并发删除，此处仅跳过本次 hit_count，不影响本包已命中白名单的放行裁决。
+	 */
 	if (ctx.wl_addr_id != 0) {
-		struct rule_lpm_key wl_rk = {
-			.prefixlen = RULE_LOOKUP_PREFIXLEN,
-			.ifindex   = ctx.ifindex,
-			.addr_id   = ctx.wl_addr_id,
-			.proto     = ctx.proto,
-			.meta      = RULE_META(ctx.dir, LIST_WHITE),
-			.dst_port  = ctx.rule_l4_key,
-		};
-		struct rule_lpm_val *wl_val = bpf_map_lookup_elem(&rule_lpm_map, &wl_rk);
-		if (wl_val) {
-			__sync_fetch_and_add(&wl_val->hit_count, 1);
+		if (cfg_enable_wl_hit_count) {
+			struct rule_lpm_key wl_rk = {
+				.prefixlen = RULE_LOOKUP_PREFIXLEN,
+				.ifindex   = ctx.ifindex,
+				.addr_id   = ctx.wl_addr_id,
+				.proto     = ctx.proto,
+				.meta      = RULE_META(ctx.dir, LIST_WHITE),
+				.dst_port  = ctx.rule_l4_key,
+			};
+			struct rule_lpm_val *wl_val = bpf_map_lookup_elem(&rule_lpm_map, &wl_rk);
+			if (wl_val) {
+				__sync_fetch_and_add(&wl_val->hit_count, 1);
+			}
 		}
 		create_conntrack(&ctx);
 		return TC_ACT_OK;

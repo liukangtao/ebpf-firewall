@@ -17,25 +17,26 @@ func TestLoadDaemonConfigDefaultsAndPrecedence(t *testing.T) {
 	}
 	if cfg.SocketPath != DefaultSocketPath || cfg.SocketMode != 0o600 ||
 		cfg.LogFormat != "text" || cfg.TCPriority != 1 || cfg.CTGCInterval != 30*time.Second ||
-		cfg.CT6MapSize != 262144 || cfg.Addr6MapSize != 1048576 || cfg.DropExcessVlan {
+		cfg.CT6MapSize != 262144 || cfg.Addr6MapSize != 1048576 || cfg.DropExcessVlan || cfg.EnableWlHitCount {
 		t.Fatalf("unexpected default config: %+v", cfg)
 	}
 
 	envMap := map[string]string{
-		"EFD_SOCKET":           "/tmp/test-efd.sock",
-		"EFD_SOCKET_MODE":      "0O660",
-		"EFD_LOG_LEVEL":        "debug",
-		"EFD_LOG_FORMAT":       "json",
-		"EFD_LOG_MAX_SIZE":     "50",
-		"EFD_LOG_MAX_BACKUPS":  "3",
-		"EFD_LOG_MAX_AGE":      "7",
-		"EFD_TC_PRIORITY":      "10",
-		"EFD_CT_GC_INTERVAL":   "45s",
-		"EFD_NIC_MAP_SIZE":     "512",
-		"EFD_CT6_MAP_SIZE":     "4096",
-		"EFD_ADDR6_MAP_SIZE":   "8192",
-		"EFD_TCP_TIMEOUT":      "10m",
-		"EFD_DROP_EXCESS_VLAN": "true",
+		"EFD_SOCKET":              "/tmp/test-efd.sock",
+		"EFD_SOCKET_MODE":         "0O660",
+		"EFD_LOG_LEVEL":           "debug",
+		"EFD_LOG_FORMAT":          "json",
+		"EFD_LOG_MAX_SIZE":        "50",
+		"EFD_LOG_MAX_BACKUPS":     "3",
+		"EFD_LOG_MAX_AGE":         "7",
+		"EFD_TC_PRIORITY":         "10",
+		"EFD_CT_GC_INTERVAL":      "45s",
+		"EFD_NIC_MAP_SIZE":        "512",
+		"EFD_CT6_MAP_SIZE":        "4096",
+		"EFD_ADDR6_MAP_SIZE":      "8192",
+		"EFD_TCP_TIMEOUT":         "10m",
+		"EFD_DROP_EXCESS_VLAN":    "true",
+		"EFD_ENABLE_WL_HIT_COUNT": "true",
 	}
 	getenv := func(k string) string { return envMap[k] }
 
@@ -61,12 +62,13 @@ func TestLoadDaemonConfigDefaultsAndPrecedence(t *testing.T) {
 		t.Fatalf("unexpected log rotation config: %+v", cfg)
 	}
 	if cfg.TCPriority != 20 || cfg.CTGCInterval != 45*time.Second || cfg.NicMapSize != 512 ||
-		cfg.CT6MapSize != 4096 || cfg.Addr6MapSize != 8192 || cfg.TCPTimeout != 10*time.Minute || !cfg.DropExcessVlan {
+		cfg.CT6MapSize != 4096 || cfg.Addr6MapSize != 8192 || cfg.TCPTimeout != 10*time.Minute ||
+		!cfg.DropExcessVlan || !cfg.EnableWlHitCount {
 		t.Fatalf("unexpected overrides: %+v", cfg)
 	}
-	cfgFalse, err := LoadDaemonConfig([]string{"--drop-excess-vlan=false"}, getenv, nil)
-	if err != nil || cfgFalse.DropExcessVlan {
-		t.Fatalf("flag override --drop-excess-vlan=false failed: (%+v, %v)", cfgFalse, err)
+	cfgFalse, err := LoadDaemonConfig([]string{"--drop-excess-vlan=false", "--enable-wl-hit-count=false"}, getenv, nil)
+	if err != nil || cfgFalse.DropExcessVlan || cfgFalse.EnableWlHitCount {
+		t.Fatalf("flag override false failed: (%+v, %v)", cfgFalse, err)
 	}
 }
 
@@ -83,6 +85,7 @@ func TestToBPFOptionsAndHelpOutput(t *testing.T) {
 	cfg.UDPTimeout = 4 * time.Second
 	cfg.ICMPTimeout = 5 * time.Second
 	cfg.DropExcessVlan = true
+	cfg.EnableWlHitCount = true
 
 	opts := cfg.ToBPFOptions()
 	if opts.NicMapSize != 111 || opts.CTMapSize != 222 || opts.CT6MapSize != 223 ||
@@ -90,7 +93,8 @@ func TestToBPFOptionsAndHelpOutput(t *testing.T) {
 		t.Fatalf("unexpected map sizes in ToBPFOptions: %+v", opts)
 	}
 	if opts.TCPTimeout != 12*time.Second || opts.TCPCloseTimeout != 3*time.Second ||
-		opts.UDPTimeout != 4*time.Second || opts.ICMPTimeout != 5*time.Second || !opts.DropExcessVlan {
+		opts.UDPTimeout != 4*time.Second || opts.ICMPTimeout != 5*time.Second ||
+		!opts.DropExcessVlan || !opts.EnableWlHitCount {
 		t.Fatalf("unexpected timeouts in ToBPFOptions: %+v", opts)
 	}
 
@@ -145,6 +149,7 @@ func TestLoadDaemonConfigValidationErrors(t *testing.T) {
 		{name: "bad env udp timeout", env: map[string]string{"EFD_UDP_TIMEOUT": "invalid"}},
 		{name: "bad env icmp timeout", env: map[string]string{"EFD_ICMP_TIMEOUT": "invalid"}},
 		{name: "bad env drop excess vlan", env: map[string]string{"EFD_DROP_EXCESS_VLAN": "maybe"}},
+		{name: "bad env enable wl hit count", env: map[string]string{"EFD_ENABLE_WL_HIT_COUNT": "maybe"}},
 		{name: "positional args", args: []string{"extra"}},
 	}
 

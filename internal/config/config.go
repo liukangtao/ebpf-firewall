@@ -69,7 +69,8 @@ type DaemonConfig struct {
 	UDPTimeout      time.Duration
 	ICMPTimeout     time.Duration
 
-	DropExcessVlan bool
+	DropExcessVlan   bool
+	EnableWlHitCount bool
 }
 
 // DefaultDaemonConfig 返回与设计文档基线完全一致的守护进程默认配置。
@@ -104,17 +105,18 @@ func DefaultDaemonConfig() DaemonConfig {
 // ToBPFOptions 将守护进程配置转换为 eBPF 加载参数。
 func (c DaemonConfig) ToBPFOptions() bpf.Options {
 	return bpf.Options{
-		NicMapSize:      c.NicMapSize,
-		CTMapSize:       c.CTMapSize,
-		CT6MapSize:      c.CT6MapSize,
-		AddrMapSize:     c.AddrMapSize,
-		Addr6MapSize:    c.Addr6MapSize,
-		RuleMapSize:     c.RuleMapSize,
-		TCPTimeout:      c.TCPTimeout,
-		TCPCloseTimeout: c.TCPCloseTimeout,
-		UDPTimeout:      c.UDPTimeout,
-		ICMPTimeout:     c.ICMPTimeout,
-		DropExcessVlan:  c.DropExcessVlan,
+		NicMapSize:       c.NicMapSize,
+		CTMapSize:        c.CTMapSize,
+		CT6MapSize:       c.CT6MapSize,
+		AddrMapSize:      c.AddrMapSize,
+		Addr6MapSize:     c.Addr6MapSize,
+		RuleMapSize:      c.RuleMapSize,
+		TCPTimeout:       c.TCPTimeout,
+		TCPCloseTimeout:  c.TCPCloseTimeout,
+		UDPTimeout:       c.UDPTimeout,
+		ICMPTimeout:      c.ICMPTimeout,
+		DropExcessVlan:   c.DropExcessVlan,
+		EnableWlHitCount: c.EnableWlHitCount,
 	}
 }
 
@@ -171,6 +173,7 @@ func LoadDaemonConfig(args []string, getenv func(string) string, helpOut io.Writ
 	fs.DurationVar(&cfg.UDPTimeout, "udp-timeout", cfg.UDPTimeout, "UDP 连接超时 (env: EFD_UDP_TIMEOUT)")
 	fs.DurationVar(&cfg.ICMPTimeout, "icmp-timeout", cfg.ICMPTimeout, "其他无端口协议连接超时（历史命名；ICMP/ICMPv6 已跳过连接表） (env: EFD_ICMP_TIMEOUT)")
 	fs.BoolVar(&cfg.DropExcessVlan, "drop-excess-vlan", cfg.DropExcessVlan, "剥离 2 层 VLAN 后仍为 VLAN 标签（3 层及以上）时按畸形包丢弃，测试模式记日志 (env: EFD_DROP_EXCESS_VLAN)")
+	fs.BoolVar(&cfg.EnableWlHitCount, "enable-wl-hit-count", cfg.EnableWlHitCount, "启用白名单命中二次查表补记 hit_count，默认关闭以消除热路径二次 LPM 查找 (env: EFD_ENABLE_WL_HIT_COUNT)")
 
 	if err := fs.Parse(args); err != nil {
 		return DaemonConfig{}, err
@@ -365,6 +368,13 @@ func applyEnvOverrides(cfg *DaemonConfig, getenv func(string) string) error {
 			return fmt.Errorf("invalid EFD_DROP_EXCESS_VLAN %q: %w", v, err)
 		}
 		cfg.DropExcessVlan = b
+	}
+	if v, ok := lookupEnvNonEmpty(getenv, "EFD_ENABLE_WL_HIT_COUNT"); ok {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid EFD_ENABLE_WL_HIT_COUNT %q: %w", v, err)
+		}
+		cfg.EnableWlHitCount = b
 	}
 	return nil
 }

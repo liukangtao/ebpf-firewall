@@ -93,6 +93,7 @@ const (
 	firewallProgTcFwEgress          = "tc_fw_egress"
 	firewallProgTcFwIngress         = "tc_fw_ingress"
 	firewallVarCfgDropExcessVlan    = "cfg_drop_excess_vlan"
+	firewallVarCfgEnableWlHitCount  = "cfg_enable_wl_hit_count"
 	firewallVarCfgIcmpTimeoutNs     = "cfg_icmp_timeout_ns"
 	firewallVarCfgTcpCloseTimeoutNs = "cfg_tcp_close_timeout_ns"
 	firewallVarCfgTcpTimeoutNs      = "cfg_tcp_timeout_ns"
@@ -163,6 +164,7 @@ type firewallMapSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type firewallVariableSpecs struct {
 	CfgDropExcessVlan    *ebpf.VariableSpec `ebpf:"cfg_drop_excess_vlan"`
+	CfgEnableWlHitCount  *ebpf.VariableSpec `ebpf:"cfg_enable_wl_hit_count"`
 	CfgIcmpTimeoutNs     *ebpf.VariableSpec `ebpf:"cfg_icmp_timeout_ns"`
 	CfgTcpCloseTimeoutNs *ebpf.VariableSpec `ebpf:"cfg_tcp_close_timeout_ns"`
 	CfgTcpTimeoutNs      *ebpf.VariableSpec `ebpf:"cfg_tcp_timeout_ns"`
@@ -215,6 +217,7 @@ func (m *firewallMaps) Close() error {
 // It can be passed to loadFirewallObjects or ebpf.CollectionSpec.LoadAndAssign.
 type firewallVariables struct {
 	CfgDropExcessVlan    *ebpf.Variable `ebpf:"cfg_drop_excess_vlan"`
+	CfgEnableWlHitCount  *ebpf.Variable `ebpf:"cfg_enable_wl_hit_count"`
 	CfgIcmpTimeoutNs     *ebpf.Variable `ebpf:"cfg_icmp_timeout_ns"`
 	CfgTcpCloseTimeoutNs *ebpf.Variable `ebpf:"cfg_tcp_close_timeout_ns"`
 	CfgTcpTimeoutNs      *ebpf.Variable `ebpf:"cfg_tcp_timeout_ns"`

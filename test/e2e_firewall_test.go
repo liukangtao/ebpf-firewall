@@ -130,6 +130,7 @@ func TestDataPlanePolicyLoggingAndConntrackE2E(t *testing.T) {
 	cfg.RuleMapSize = 4096
 	cfg.TCPCloseTimeout = 1 * time.Second
 	cfg.CTGCInterval = 0 // 由测试显式调用 GCConntrackOnce 控制时序
+	cfg.EnableWlHitCount = true
 
 	objs, err := bpf.Load(cfg.ToBPFOptions())
 	if err != nil {

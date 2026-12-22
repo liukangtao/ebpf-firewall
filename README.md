@@ -60,7 +60,7 @@ sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" make test-scale
 ## 快速上手示例
 
 ```bash
-# 启动守护进程（默认监听 /run/ebpf-firewall/daemon.sock，日志写 /var/log/ebpf-firewall/daemon.log；可选 --drop-excess-vlan）
+# 启动守护进程（默认监听 /run/ebpf-firewall/daemon.sock，日志写 /var/log/ebpf-firewall/daemon.log；可选 --drop-excess-vlan、--enable-wl-hit-count）
 sudo ./bin/efd --log-file stdout
 
 # 挂载网卡（默认进入建设模式 setup；宿主机挂容器 veth 可加 --swap-direction）
