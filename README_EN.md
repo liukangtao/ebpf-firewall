@@ -60,7 +60,7 @@ sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" make test-scale
 ## Quick Start
 
 ```bash
-# Start daemon (defaults: UDS /run/ebpf-firewall/daemon.sock, log /var/log/ebpf-firewall/daemon.log; optional --drop-excess-vlan, --enable-wl-hit-count)
+# Start daemon (defaults: UDS /run/ebpf-firewall/daemon.sock, log /var/log/ebpf-firewall/daemon.log; optional --drop-excess-vlan)
 sudo ./bin/efd --log-file stdout
 
 # Attach an interface (defaults to setup mode; add --swap-direction for host-side container veth peer view)

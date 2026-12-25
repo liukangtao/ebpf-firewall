@@ -39,8 +39,6 @@ type Options struct {
 
 	// DropExcessVlan 控制剥离 2 层 VLAN 后仍为 VLAN 标签（3 层及以上）时的动作：false=放行，true=按畸形包处理。
 	DropExcessVlan bool
-	// EnableWlHitCount 控制是否启用白名单命中二次查表补记 hit_count：false=关闭（默认，消除二次 LPM 查找），true=开启（调试/测试用）。
-	EnableWlHitCount bool
 }
 
 // Objects 封装已加载到内核的共享 eBPF 程序与 7 张 BPF Map（6 张核心数据 Map + 1 张 Perf 事件表）。
@@ -143,13 +141,6 @@ func applyOptions(spec *ebpf.CollectionSpec, opts Options) error {
 	}
 	if err := specs.CfgDropExcessVlan.Set(dropExcess); err != nil {
 		return fmt.Errorf("set rodata %s: %w", firewallVarCfgDropExcessVlan, err)
-	}
-	enableWlHitCount := uint32(0)
-	if opts.EnableWlHitCount {
-		enableWlHitCount = 1
-	}
-	if err := specs.CfgEnableWlHitCount.Set(enableWlHitCount); err != nil {
-		return fmt.Errorf("set rodata %s: %w", firewallVarCfgEnableWlHitCount, err)
 	}
 	return nil
 }

@@ -26,8 +26,6 @@ volatile const __u64 cfg_udp_timeout_ns       = 60ULL * 1000000000ULL;
 volatile const __u64 cfg_icmp_timeout_ns      = 15ULL * 1000000000ULL;
 /* 剥离 2 层 VLAN 后仍为 802.1Q/802.1AD 时的动作：0=放行（默认），非 0=按畸形包处理（正式丢弃/测试记日志）。 */
 volatile const __u32 cfg_drop_excess_vlan     = 0;
-/* 是否启用白名单命中二次查表补记 hit_count：0=关闭（默认，消除热路径二次 LPM 查找），非 0=开启（调试/测试用）。 */
-volatile const __u32 cfg_enable_wl_hit_count  = 0;
 
 /* 1. nic_state_map：以系统 ifindex 为键合并存储运行模式与双栈掩码位图（24B） */
 struct {
@@ -104,7 +102,7 @@ struct pkt_ctx {
 	__u8   tcp_closing;
 	__u8   family;
 	__u8   ip6_hop_limit;
-	__u32  wl_addr_id;
+	__u8   wl_hit;
 };
 
 static __always_inline int is_test_mode(__u8 mode)
@@ -812,7 +810,8 @@ static __noinline int check_masklen_rules(struct pkt_ctx *ctx, __u32 masklen, __
 		rk.meta = RULE_META(ctx->dir, LIST_WHITE);
 		struct rule_lpm_val *wl_val = bpf_map_lookup_elem(&rule_lpm_map, &rk);
 		if (wl_val) {
-			ctx->wl_addr_id = *addr_id;
+			__sync_fetch_and_add(&wl_val->hit_count, 1);
+			ctx->wl_hit = 1;
 			return 2;
 		}
 	}
@@ -855,7 +854,8 @@ static __noinline int check_masklen_rules_v6(struct pkt_ctx *ctx, __u32 masklen,
 		rk.meta = RULE_META(ctx->dir, LIST_WHITE);
 		struct rule_lpm_val *wl_val = bpf_map_lookup_elem(&rule_lpm_map, &rk);
 		if (wl_val) {
-			ctx->wl_addr_id = *addr_id;
+			__sync_fetch_and_add(&wl_val->hit_count, 1);
+			ctx->wl_hit = 1;
 			return 2;
 		}
 	}
@@ -869,7 +869,7 @@ static __noinline int scan_v4_block(struct pkt_ctx *ctx, __u32 bm)
 #pragma unroll
 	for (int bit = 31; bit >= 0; bit--) {
 		if (bm & (1U << bit)) {
-			int ret = check_masklen_rules(ctx, (__u32)(bit + 1), ctx->wl_addr_id == 0);
+			int ret = check_masklen_rules(ctx, (__u32)(bit + 1), !ctx->wl_hit);
 			if (ret == 1) {
 				return 1;
 			}
@@ -884,7 +884,7 @@ static __noinline int scan_v6_block(struct pkt_ctx *ctx, __u32 bm, __u32 base_ma
 #pragma unroll
 	for (int bit = 31; bit >= 0; bit--) {
 		if (bm & (1U << bit)) {
-			int ret = check_masklen_rules_v6(ctx, base_masklen + (__u32)bit, ctx->wl_addr_id == 0);
+			int ret = check_masklen_rules_v6(ctx, base_masklen + (__u32)bit, !ctx->wl_hit);
 			if (ret == 1) {
 				return 1;
 			}
@@ -902,11 +902,11 @@ static __always_inline int process_packet(struct __sk_buff *skb, __u8 dir)
 	}
 
 	struct pkt_ctx ctx = {
-		.ifindex    = ifindex,
-		.dir        = dir,
-		.mode       = nic->mode,
-		.family     = FAMILY_IPV4,
-		.wl_addr_id = 0,
+		.ifindex = ifindex,
+		.dir     = dir,
+		.mode    = nic->mode,
+		.family  = FAMILY_IPV4,
+		.wl_hit  = 0,
 	};
 	__u32 mask_bitmap = nic->mask_bitmap;
 	__u32 mask6_bm0 = nic->mask6_bitmap[0];
@@ -970,26 +970,8 @@ static __always_inline int process_packet(struct __sk_buff *skb, __u8 dir)
 		}
 	}
 
-	/*
-	 * 白名单计数延迟补记（默认关闭，通过 cfg_enable_wl_hit_count / --enable-wl-hit-count 开启）：
-	 * 避免扫描子函数提前累加（防止同时命中黑名单时误记）或跨 __noinline 返回 Map 指针。
-	 * 若规则恰在扫描与补查之间被并发删除，此处仅跳过本次 hit_count，不影响本包已命中白名单的放行裁决。
-	 */
-	if (ctx.wl_addr_id != 0) {
-		if (cfg_enable_wl_hit_count) {
-			struct rule_lpm_key wl_rk = {
-				.prefixlen = RULE_LOOKUP_PREFIXLEN,
-				.ifindex   = ctx.ifindex,
-				.addr_id   = ctx.wl_addr_id,
-				.proto     = ctx.proto,
-				.meta      = RULE_META(ctx.dir, LIST_WHITE),
-				.dst_port  = ctx.rule_l4_key,
-			};
-			struct rule_lpm_val *wl_val = bpf_map_lookup_elem(&rule_lpm_map, &wl_rk);
-			if (wl_val) {
-				__sync_fetch_and_add(&wl_val->hit_count, 1);
-			}
-		}
+	/* 首次命中白名单已在扫描阶段原地累加 hit_count（取消二次查表）；若更短掩码命中黑名单，该白名单同样计为一次尝试命中。 */
+	if (ctx.wl_hit) {
 		create_conntrack(&ctx);
 		return TC_ACT_OK;
 	}

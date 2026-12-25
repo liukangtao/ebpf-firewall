@@ -286,7 +286,7 @@ func TestPacketParseBoundsRegressionE2E(t *testing.T) {
 		}
 	}
 
-	// 验证默认 EnableWlHitCount=false 时：白名单仍正常放行，但不执行二次查表补记 hit_count。
+	// 验证白名单单循环直接累加 hit_count（无二次查表与开关）：白名单模式与黑名单模式命中均当场 +1。
 	if _, err := eng.SetNicMode(ctx, e2eIfindex, model.ModeWhitelist); err != nil {
 		t.Fatalf("SetNicMode whitelist: %v", err)
 	}
@@ -307,7 +307,13 @@ func TestPacketParseBoundsRegressionE2E(t *testing.T) {
 		t.Fatalf("BatchApplyRules whitelist ICMP: %v", err)
 	}
 	if got := runTCProg(t, objs.IngressProg, buildEthIPv4ICMPPkt(src4, dst4, 8, 0), e2eIfindex); got != e2eTCActOK {
-		t.Fatalf("whitelist ICMP should pass with EnableWlHitCount=false, got %d", got)
+		t.Fatalf("whitelist ICMP should pass in whitelist mode, got %d", got)
+	}
+	if _, err := eng.SetNicMode(ctx, e2eIfindex, model.ModeBlacklist); err != nil {
+		t.Fatalf("SetNicMode blacklist: %v", err)
+	}
+	if got := runTCProg(t, objs.IngressProg, buildEthIPv4ICMPPkt(src4, dst4, 8, 0), e2eIfindex); got != e2eTCActOK {
+		t.Fatalf("whitelist ICMP should pass in blacklist mode, got %d", got)
 	}
 	snap, err := eng.DebugListKernelRules(e2eIfindex)
 	if err != nil {
@@ -317,8 +323,8 @@ func TestPacketParseBoundsRegressionE2E(t *testing.T) {
 	for _, entry := range snap.Entries {
 		if entry.ListType == model.ListWhitelist && entry.Protocol == model.ProtoICMP {
 			sawWL = true
-			if entry.HitCount != 0 {
-				t.Fatalf("expected whitelist HitCount=0 when EnableWlHitCount=false, got %d", entry.HitCount)
+			if entry.HitCount != 2 {
+				t.Fatalf("expected whitelist HitCount=2 (whitelist+blacklist modes), got %d", entry.HitCount)
 			}
 		}
 	}

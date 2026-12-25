@@ -130,7 +130,6 @@ func TestDataPlanePolicyLoggingAndConntrackE2E(t *testing.T) {
 	cfg.RuleMapSize = 4096
 	cfg.TCPCloseTimeout = 1 * time.Second
 	cfg.CTGCInterval = 0 // 由测试显式调用 GCConntrackOnce 控制时序
-	cfg.EnableWlHitCount = true
 
 	objs, err := bpf.Load(cfg.ToBPFOptions())
 	if err != nil {
@@ -254,7 +253,7 @@ func TestDataPlanePolicyLoggingAndConntrackE2E(t *testing.T) {
 		t.Fatalf("setup mode traffic check: %v", err)
 	}
 
-	// 2. 切出到白名单模式：19001 放行建状态，19002 黑名单覆盖丢弃且不误记白名单数，19005 兜底丢弃。
+	// 2. 切出到白名单模式：19001 放行建状态，19002 黑名单覆盖丢弃（白名单 /24 长于黑名单 /16，扫描时白名单当场计为 1 次尝试命中），19005 兜底丢弃。
 	if _, err := cli.SetNicMode(ctx, &firewallv1.SetNicModeRequest{
 		Ifindex: ifIdx,
 		Mode:    firewallv1.NicMode_NIC_MODE_WHITELIST,
@@ -290,8 +289,8 @@ func TestDataPlanePolicyLoggingAndConntrackE2E(t *testing.T) {
 			blHit = e.HitCount
 		}
 	}
-	if wlHit != 1 || blHit != 1 {
-		t.Fatalf("unexpected hit counts: wl=%d (want 1), bl=%d (want 1)", wlHit, blHit)
+	if wlHit != 2 || blHit != 1 {
+		t.Fatalf("unexpected hit counts: wl=%d (want 2), bl=%d (want 1)", wlHit, blHit)
 	}
 
 	// 3. 切到黑名单测试模式 + 订阅阻断日志，验证 19002 放行记日志、VLAN 穿透记日志、IPv4 分片记日志。
