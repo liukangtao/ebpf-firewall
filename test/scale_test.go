@@ -973,3 +973,351 @@ func medianFloat64(values []float64) float64 {
 	sort.Float64s(sorted)
 	return sorted[(len(sorted)-1)/2]
 }
+
+// TestScaleIPv6CapacityExhaustionPreservesPolicyE2E 与 IPv4 容量耗尽用例对称：
+// 通过真实 gRPC + veth 链路验证 addr6_id_map 打满时返回 ResourceExhausted，
+// 且既有 IPv6 内核规则与真实流量阻断/放行策略不受任何影响。
+func TestScaleIPv6CapacityExhaustionPreservesPolicyE2E(t *testing.T) {
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+	pair := setupIsolatedVethPair(t, "10.203.2.1/24", "10.203.2.2/24")
+	const (
+		ipA = "fd00:203:1::1"
+		ipB = "fd00:203:1::2"
+	)
+	addIPv6AddrNoDAD(t, pair.nlA, "veth-a", ipA+"/64")
+	addIPv6AddrNoDAD(t, pair.nlB, "veth-b", ipB+"/64")
+	peerBytes := mustIPv616(t, ipB)
+
+	cfg := config.DefaultDaemonConfig()
+	cfg.NicMapSize = 8
+	cfg.CTMapSize = 1024
+	cfg.CT6MapSize = 1024
+	cfg.AddrMapSize = 16
+	cfg.Addr6MapSize = 16
+	cfg.RuleMapSize = 64
+
+	objs, err := bpf.Load(cfg.ToBPFOptions())
+	if err != nil {
+		t.Fatalf("bpf.Load: %v", err)
+	}
+	defer objs.Close()
+
+	tcMgr, err := tc.NewManagerAt(pair.nsA, 1)
+	if err != nil {
+		t.Fatalf("NewManagerAt: %v", err)
+	}
+	defer tcMgr.Close()
+
+	eng := engine.New(cfg, "scale-cap-v6", engine.NewBPFMapStore(objs), tcMgr, nil, objs.IngressProg.FD(), objs.EgressProg.FD(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer eng.Close()
+
+	dir, err := os.MkdirTemp("/tmp", "fw-cap-v6-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	uds, err := server.AcquireUDSListener(filepath.Join(dir, "d.sock"), 0o600, filepath.Join(dir, "d.lock"))
+	if err != nil {
+		t.Fatalf("AcquireUDSListener: %v", err)
+	}
+	defer uds.Close()
+
+	srv := server.NewGRPCServer(eng)
+	go func() { _ = srv.Serve(uds.Listener) }()
+	defer srv.Stop()
+
+	conn, err := grpc.NewClient(
+		"unix://"+filepath.Join(dir, "d.sock"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "d.sock"))
+		}),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer conn.Close()
+	cli := firewallv1.NewFirewallServiceClient(conn)
+
+	ctx := context.Background()
+	ifIdx := uint32(pair.linkA.Attrs().Index)
+	if _, err := cli.AttachNic(ctx, &firewallv1.AttachNicRequest{
+		Ifindex: ifIdx,
+		Mode:    firewallv1.NicMode_NIC_MODE_BLACKLIST,
+	}); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+
+	// 1. 先下发 2 条 IPv6 黑名单规则并确认生效。
+	seedIP := mustIPv616(t, "2001:db8:ca0::1")
+	s1, err := cli.BatchApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("s1 open: %v", err)
+	}
+	if err := s1.Send(&firewallv1.BatchApplyRulesRequest{
+		Ifindex: ifIdx,
+		UpsertRules: []*firewallv1.Rule{
+			{
+				RuleId:    1,
+				Ifindex:   ifIdx,
+				ListType:  firewallv1.ListType_LIST_TYPE_BLACKLIST,
+				Direction: firewallv1.Direction_DIRECTION_INGRESS,
+				Family:    firewallv1.IpFamily_IP_FAMILY_IPV6,
+				PeerIpV6:  seedIP[:],
+				Prefixlen: 128,
+				Protocol:  uint32(model.ProtoICMPv6),
+			},
+			{
+				RuleId:       2,
+				Ifindex:      ifIdx,
+				ListType:     firewallv1.ListType_LIST_TYPE_BLACKLIST,
+				Direction:    firewallv1.Direction_DIRECTION_INGRESS,
+				Family:       firewallv1.IpFamily_IP_FAMILY_IPV6,
+				PeerIpV6:     peerBytes[:],
+				Prefixlen:    128,
+				Protocol:     uint32(model.ProtoUDP),
+				DstPortStart: 25401,
+				DstPortEnd:   25401,
+			},
+		},
+		Commit: true,
+	}); err != nil {
+		t.Fatalf("seed v6 send: %v", err)
+	}
+	if _, err := s1.CloseAndRecv(); err != nil {
+		t.Fatalf("seed v6 commit: %v", err)
+	}
+
+	// 2. 下发超过 Addr6MapSize(16) 的批次，断言返回 ResourceExhausted 且零残留回滚。
+	s2, err := cli.BatchApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("s2 open: %v", err)
+	}
+	var over []*firewallv1.Rule
+	for i := uint32(3); i <= 30; i++ {
+		ip := mustIPv616(t, "2001:db8:ca0::1")
+		ip[15] = byte(i)
+		over = append(over, &firewallv1.Rule{
+			RuleId:    uint64(i),
+			Ifindex:   ifIdx,
+			ListType:  firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS,
+			Family:    firewallv1.IpFamily_IP_FAMILY_IPV6,
+			PeerIpV6:  ip[:],
+			Prefixlen: 128,
+			Protocol:  uint32(model.ProtoICMPv6),
+		})
+	}
+	if err := s2.Send(&firewallv1.BatchApplyRulesRequest{
+		Ifindex:     ifIdx,
+		UpsertRules: over,
+		Commit:      true,
+	}); err != nil {
+		t.Fatalf("over-capacity v6 send: %v", err)
+	}
+	_, err = s2.CloseAndRecv()
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted for addr6_id_map overflow, got %v", err)
+	}
+
+	st, err := cli.GetStatus(ctx, &firewallv1.GetStatusRequest{})
+	if err != nil || len(st.Nics) != 1 || st.Nics[0].BlacklistCount != 2 {
+		t.Fatalf("expected failed IPv6 update preserving 2 rules, got %+v (err=%v)", st, err)
+	}
+	debug, err := eng.DebugListKernelRules(ifIdx)
+	if err != nil || len(debug.Entries) != 2 {
+		t.Fatalf("expected 2 unchanged IPv6 kernel entries, got %d (err=%v)", len(debug.Entries), err)
+	}
+	assertIPv6DataPlaneTraffic(t, pair, ipA, ipB, 25401, 25402)
+}
+
+// TestScaleDualStack400kSharedRuleMapE2E 启动独立 efd 守护进程，在默认容量配置下同时装载
+// IPv4 20 万条 + IPv6 20 万条（共 40 万条）共享 rule_lpm_map，实测同步、查询、双栈增量改删、
+// 真实双栈流量生效与独立 daemon 进程 RSS 水位。
+func TestScaleDualStack400kSharedRuleMapE2E(t *testing.T) {
+	d := startPerformanceDaemon(t, "10.215.1.1/24", "10.215.1.2/24")
+	const (
+		ipA6 = "fd00:215:1::1"
+		ipB6 = "fd00:215:1::2"
+	)
+	addIPv6AddrNoDAD(t, d.pair.nlA, "veth-a", ipA6+"/64")
+	addIPv6AddrNoDAD(t, d.pair.nlB, "veth-b", ipB6+"/64")
+	peerV6 := mustIPv616(t, ipB6)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+
+	if _, err := d.client.AttachNic(ctx, &firewallv1.AttachNicRequest{
+		Ifindex: d.ifindex,
+		Mode:    firewallv1.NicMode_NIC_MODE_BLACKLIST,
+	}); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+
+	baseMem := readProcessMemory(t, d.command.Process.Pid)
+	logMemoryMetric(t, "dual400k_daemon_baseline_rss", baseMem.rss)
+
+	const perListPerFamily = 100000
+	const chunkSize = 2000
+
+	syncStart := time.Now()
+	stream, err := d.client.SyncRules(ctx)
+	if err != nil {
+		t.Fatalf("SyncRules open: %v", err)
+	}
+	buf := make([]*firewallv1.Rule, 0, chunkSize)
+	flush := func(commit bool) {
+		if err := stream.Send(&firewallv1.SyncRulesRequest{
+			Ifindex: d.ifindex,
+			Rules:   buf,
+			Commit:  commit,
+		}); err != nil {
+			t.Fatalf("SyncRules Send: %v", err)
+		}
+		buf = buf[:0]
+	}
+
+	// IPv4 黑/白各 10 万条（RuleID 1..200000）
+	for i := 1; i <= perListPerFamily; i++ {
+		r := simplePerformanceRule(i, firewallv1.ListType_LIST_TYPE_BLACKLIST, d.ifindex)
+		if i == 1 {
+			r.PeerIp = mustIPv4(t, "10.215.1.2")
+			r.Prefixlen = 32
+			r.Protocol = uint32(model.ProtoUDP)
+			r.DstPortStart = 443
+			r.DstPortEnd = 443
+		}
+		buf = append(buf, r)
+		if len(buf) >= chunkSize {
+			flush(false)
+		}
+	}
+	for i := 1; i <= perListPerFamily; i++ {
+		buf = append(buf, simplePerformanceRule(i, firewallv1.ListType_LIST_TYPE_WHITELIST, d.ifindex))
+		if len(buf) >= chunkSize {
+			flush(false)
+		}
+	}
+
+	// IPv6 黑/白各 10 万条（RuleID 200001..400000）
+	buildV6 := func(pos uint32, list firewallv1.ListType) *firewallv1.Rule {
+		id := uint64(200000 + pos)
+		ip := make([]byte, 16)
+		ip[0], ip[1], ip[2], ip[3] = 0x20, 0x01, 0x0d, 0xb8
+		if list == firewallv1.ListType_LIST_TYPE_BLACKLIST {
+			ip[5] = 0x20
+		} else {
+			id += perListPerFamily
+			ip[5] = 0x30
+		}
+		ip[12] = byte(pos >> 24)
+		ip[13] = byte(pos >> 16)
+		ip[14] = byte(pos >> 8)
+		ip[15] = byte(pos)
+		r := &firewallv1.Rule{
+			RuleId:       id,
+			Ifindex:      d.ifindex,
+			ListType:     list,
+			Direction:    firewallv1.Direction_DIRECTION_INGRESS,
+			Family:       firewallv1.IpFamily_IP_FAMILY_IPV6,
+			PeerIpV6:     ip,
+			Prefixlen:    128,
+			Protocol:     uint32(model.ProtoTCP),
+			DstPortStart: uint32(10000 + (pos % 1000)),
+			DstPortEnd:   uint32(10000 + (pos % 1000)),
+		}
+		if list == firewallv1.ListType_LIST_TYPE_BLACKLIST && pos == 1 {
+			r.PeerIpV6 = peerV6[:]
+			r.Protocol = uint32(model.ProtoUDP)
+			r.DstPortStart = 443
+			r.DstPortEnd = 443
+		}
+		return r
+	}
+	for i := uint32(1); i <= perListPerFamily; i++ {
+		buf = append(buf, buildV6(i, firewallv1.ListType_LIST_TYPE_BLACKLIST))
+		if len(buf) >= chunkSize {
+			flush(false)
+		}
+	}
+	for i := uint32(1); i <= perListPerFamily; i++ {
+		buf = append(buf, buildV6(i, firewallv1.ListType_LIST_TYPE_WHITELIST))
+		isLast := i == perListPerFamily
+		if len(buf) >= chunkSize || isLast {
+			flush(isLast)
+		}
+	}
+	syncResp, err := stream.CloseAndRecv()
+	if err != nil {
+		t.Fatalf("SyncRules 400k CloseAndRecv: %v", err)
+	}
+	syncDur := time.Since(syncStart)
+	assertRuleCounts(t, syncResp.Nic, perListPerFamily*2, perListPerFamily*2)
+	logDurationMetric(t, "sync_dual400k", syncDur)
+
+	// 验证双栈真实 UDP 拦截/放行同时生效。
+	assertPerformanceTraffic(t, d.pair, "10.215.1.1", "10.215.1.2", 443, 444)
+	assertIPv6DataPlaneTraffic(t, d.pair, ipA6, ipB6, 443, 444)
+
+	listDur, listed := listAllPerformanceRules(t, ctx, d.client, d.ifindex)
+	if listed != perListPerFamily*4 {
+		t.Fatalf("ListRules returned %d rules, want %d", listed, perListPerFamily*4)
+	}
+	logDurationMetric(t, "list_dual400k", listDur)
+
+	// 1,000 条双栈增量改删（IPv4 + IPv6 各 250 覆盖 + 250 删除）。
+	incStart := time.Now()
+	bStream, err := d.client.BatchApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("BatchApplyRules open: %v", err)
+	}
+	var upserts []*firewallv1.Rule
+	var deletes []uint64
+	for i := uint32(2); i <= 251; i++ {
+		u4 := simplePerformanceRule(int(i), firewallv1.ListType_LIST_TYPE_BLACKLIST, d.ifindex)
+		u4.DstPortStart = 20000
+		u4.DstPortEnd = 20000
+		upserts = append(upserts, u4)
+		deletes = append(deletes, uint64(i+250))
+
+		u6 := buildV6(i, firewallv1.ListType_LIST_TYPE_BLACKLIST)
+		u6.DstPortStart = 20000
+		u6.DstPortEnd = 20000
+		upserts = append(upserts, u6)
+		deletes = append(deletes, uint64(200000+i+250))
+	}
+	if err := bStream.Send(&firewallv1.BatchApplyRulesRequest{
+		Ifindex:       d.ifindex,
+		UpsertRules:   upserts,
+		DeleteRuleIds: deletes,
+		Commit:        true,
+	}); err != nil {
+		t.Fatalf("BatchApplyRules send: %v", err)
+	}
+	bResp, err := bStream.CloseAndRecv()
+	if err != nil {
+		t.Fatalf("BatchApplyRules commit: %v", err)
+	}
+	incDur := time.Since(incStart)
+	assertRuleCounts(t, bResp.Nic, perListPerFamily*2-500, perListPerFamily*2)
+	logDurationMetric(t, "batch_1k_on_dual400k", incDur)
+
+	st, err := d.client.GetStatus(ctx, &firewallv1.GetStatusRequest{})
+	if err != nil {
+		t.Fatalf("GetStatus: %v", err)
+	}
+	t.Logf("PERF_METRIC name=dual400k_rule_lpm value=%d unit=entries", mapUsage(st, "rule_lpm"))
+	t.Logf("PERF_METRIC name=dual400k_addr_id value=%d unit=entries", mapUsage(st, "addr_id"))
+	t.Logf("PERF_METRIC name=dual400k_addr6_id value=%d unit=entries", mapUsage(st, "addr6_id"))
+
+	peakMem := readProcessMemory(t, d.command.Process.Pid)
+	logMemoryMetric(t, "dual400k_daemon_peak_rss", peakMem.peak)
+	delta := uint64(0)
+	if peakMem.peak > baseMem.rss {
+		delta = peakMem.peak - baseMem.rss
+	}
+	logMemoryMetric(t, "dual400k_daemon_peak_rss_delta", delta)
+}
