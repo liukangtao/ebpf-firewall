@@ -679,3 +679,48 @@ func TestCLIIPv6DualStackAndHelpWarnings(t *testing.T) {
 		t.Fatalf("expected syntax error for invalid --family, got %d", code)
 	}
 }
+
+func TestCLIAnyProtocolCommands(t *testing.T) {
+	sock, _, cleanup := startTestCLIDaemon(t)
+	defer cleanup()
+	ifaces := fakeIfaceResolver{
+		byName: map[string]uint32{"eth0": 5},
+		byIdx:  map[uint32]string{5: "eth0"},
+	}
+	if _, _, code := runCLI(t, sock, ifaces, "nic", "attach", "--nic", "eth0", "--mode", "blacklist"); code != ExitOK {
+		t.Fatalf("attach failed: %d", code)
+	}
+
+	// 非法组合必须返回退出码 2。
+	for _, badArgs := range [][]string{
+		{"rule", "set", "--nic", "eth0", "--id", "1", "--list", "black", "--dir", "ingress", "--cidr", "10.0.0.0/24", "--proto", "any", "--dport", "80"},
+		{"rule", "set", "--nic", "eth0", "--id", "2", "--list", "black", "--dir", "ingress", "--cidr", "10.0.0.0/24", "--proto", "any", "--dport", "any"},
+		{"rule", "set", "--nic", "eth0", "--id", "3", "--list", "black", "--dir", "ingress", "--cidr", "::/0", "--proto", "any", "--icmp-type", "135"},
+		{"rule", "set", "--nic", "eth0", "--id", "4", "--list", "black", "--dir", "ingress", "--cidr", "::/0", "--proto", "any", "--icmp-code", "0"},
+		{"rule", "set", "--nic", "eth0", "--id", "5", "--list", "black", "--dir", "ingress", "--cidr", "10.0.0.0/24", "--proto", "0"},
+	} {
+		if _, _, code := runCLI(t, sock, ifaces, badArgs...); code != ExitSyntax {
+			t.Fatalf("badArgs %v got exit code %d, want %d", badArgs, code, ExitSyntax)
+		}
+	}
+
+	// 下发 IPv4 黑通配与 IPv6 白通配（大小写不敏感）。
+	for _, args := range [][]string{
+		{"rule", "set", "--nic", "eth0", "--id", "10", "--list", "black", "--dir", "ingress", "--cidr", "10.0.0.0/24", "--proto", "any"},
+		{"rule", "set", "--nic", "eth0", "--id", "11", "--list", "white", "--dir", "ingress", "--cidr", "2001:db8::/32", "--proto", "ANY"},
+	} {
+		if _, errOut, code := runCLI(t, sock, ifaces, args...); code != ExitOK {
+			t.Fatalf("cmd %v failed: code=%d err=%s", args, code, errOut)
+		}
+	}
+
+	out, _, code := runCLI(t, sock, ifaces, "rule", "list", "--nic", "eth0")
+	if code != ExitOK || !strings.Contains(out, "any") || !strings.Contains(out, "10.0.0.0/24") || !strings.Contains(out, "2001:db8::/32") {
+		t.Fatalf("unexpected rule list for any protocol: code=%d out=%q", code, out)
+	}
+
+	out, _, code = runCLI(t, sock, ifaces, "debug", "kernel-rules", "--nic", "eth0")
+	if code != ExitOK || !strings.Contains(out, "ANY_FLAGS") || !strings.Contains(out, "v4-black,v6-white") || !strings.Contains(out, "any/0") {
+		t.Fatalf("unexpected debug kernel-rules for any protocol: code=%d out=%q", code, out)
+	}
+}

@@ -23,12 +23,13 @@ type PortPrefix struct {
 
 // CompiledKey 表示与内核 rule_lpm_map 一一对应的去重引用计数逻辑键（不含 AddrID，由引擎按 CIDR 分配后填充）。
 type CompiledKey struct {
-	Ifindex   uint32
-	ListType  ListType
-	Direction Direction
-	Protocol  Protocol
-	CIDR      CIDRPrefix
-	Port      PortPrefix
+	Ifindex     uint32
+	ListType    ListType
+	Direction   Direction
+	Protocol    Protocol
+	AnyProtocol bool
+	CIDR        CIDRPrefix
+	Port        PortPrefix
 }
 
 // SplitCIDR 将 0~32 掩码网段预编译为 /1~/32 条目；0.0.0.0/0 统一拆为 0.0.0.0/1 与 128.0.0.0/1。
@@ -123,7 +124,9 @@ func ExpandRule(r Rule) ([]CompiledKey, error) {
 	}
 
 	var ports []PortPrefix
-	if norm.Protocol.HasICMPTypeCode() {
+	if norm.AnyProtocol || (!norm.Protocol.HasPorts() && !norm.Protocol.HasICMPTypeCode()) {
+		ports = []PortPrefix{{Port: 0, NetPort: 0, MaskLen: 0}}
+	} else if norm.Protocol.HasICMPTypeCode() {
 		switch {
 		case !norm.HasICMPType:
 			ports = []PortPrefix{{Port: 0, NetPort: 0, MaskLen: 0}}
@@ -134,8 +137,6 @@ func ExpandRule(r Rule) ([]CompiledKey, error) {
 			p := (uint16(norm.ICMPType) << 8) | uint16(norm.ICMPCode)
 			ports = []PortPrefix{{Port: p, NetPort: Htons(p), MaskLen: 16}}
 		}
-	} else if !norm.Protocol.HasPorts() {
-		ports = []PortPrefix{{Port: 0, NetPort: 0, MaskLen: 0}}
 	} else {
 		ports, err = SplitPortRange(norm.DstPortStart, norm.DstPortEnd)
 		if err != nil {
@@ -147,12 +148,13 @@ func ExpandRule(r Rule) ([]CompiledKey, error) {
 	for _, c := range cidrs {
 		for _, p := range ports {
 			keys = append(keys, CompiledKey{
-				Ifindex:   norm.Ifindex,
-				ListType:  norm.ListType,
-				Direction: norm.Direction,
-				Protocol:  norm.Protocol,
-				CIDR:      c,
-				Port:      p,
+				Ifindex:     norm.Ifindex,
+				ListType:    norm.ListType,
+				Direction:   norm.Direction,
+				Protocol:    norm.Protocol,
+				AnyProtocol: norm.AnyProtocol,
+				CIDR:        c,
+				Port:        p,
 			})
 		}
 	}

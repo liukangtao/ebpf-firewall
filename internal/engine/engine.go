@@ -79,6 +79,7 @@ type BlockLog struct {
 type KernelNicState struct {
 	Ifindex     uint32
 	Mode        model.NicMode
+	Flags       uint8
 	MaskBitmap  uint32
 	Mask6Bitmap [4]uint32
 }
@@ -89,6 +90,7 @@ type KernelRuleEntry struct {
 	ListType    model.ListType
 	Direction   model.Direction
 	Protocol    model.Protocol
+	AnyProtocol bool
 	AddrID      uint32
 	Family      model.IpFamily
 	PeerIP      uint32
@@ -132,6 +134,7 @@ type nicState struct {
 	bitmap         uint32
 	mask6Counts    [129]uint64
 	bitmap6        [4]uint32
+	flags          uint8
 	blacklistCount uint64
 	whitelistCount uint64
 }
@@ -557,6 +560,7 @@ func (e *Engine) purgeCompiledRulesLocked(nic *nicState) error {
 		nic.bitmap = 0
 		nic.mask6Counts = [129]uint64{}
 		nic.bitmap6 = [4]uint32{}
+		nic.flags = 0
 	} else {
 		for ck := range deletedRules {
 			delete(nic.compiledRefs, ck)
@@ -565,7 +569,9 @@ func (e *Engine) purgeCompiledRulesLocked(nic *nicState) error {
 		var bitmap uint32
 		var mask6Counts [129]uint64
 		var bitmap6 [4]uint32
+		var flags uint8
 		for ck := range nic.compiledRefs {
+			flags |= anyProtocolFlagFor(ck)
 			ml := ck.CIDR.MaskLen
 			if ck.CIDR.Family == model.FamilyIPv6 {
 				mask6Counts[ml]++
@@ -579,6 +585,7 @@ func (e *Engine) purgeCompiledRulesLocked(nic *nicState) error {
 		nic.bitmap = bitmap
 		nic.mask6Counts = mask6Counts
 		nic.bitmap6 = bitmap6
+		nic.flags = flags
 	}
 	e.stateMu.Unlock()
 
@@ -650,7 +657,7 @@ func (e *Engine) SetNicMode(ctx context.Context, ifindex uint32, targetMode mode
 	if err != nil {
 		return NicSummary{}, err
 	}
-	if err := e.maps.PutNicState(ifindex, bpf.NicStateVal{Mode: bpfMode, MaskBitmap: nic.bitmap, Mask6Bitmap: nic.bitmap6}); err != nil {
+	if err := e.maps.PutNicState(ifindex, bpf.NicStateVal{Mode: bpfMode, Flags: nic.flags, MaskBitmap: nic.bitmap, Mask6Bitmap: nic.bitmap6}); err != nil {
 		return NicSummary{}, fmt.Errorf("update nic_state_map mode: %w", err)
 	}
 
@@ -682,7 +689,7 @@ func (e *Engine) transitionToSetup(nic *nicState) error {
 		return fmt.Errorf("set setup mode in kernel: %w", err)
 	}
 	undo = append(undo, func() {
-		_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: oldBPFMode, MaskBitmap: nic.bitmap, Mask6Bitmap: nic.bitmap6})
+		_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: oldBPFMode, Flags: nic.flags, MaskBitmap: nic.bitmap, Mask6Bitmap: nic.bitmap6})
 	})
 
 	// 2. 删除该网卡全部已编译内核规则条目并准备地址引用释放。
@@ -756,6 +763,7 @@ func (e *Engine) transitionToSetup(nic *nicState) error {
 	nic.bitmap = 0
 	nic.mask6Counts = [129]uint64{}
 	nic.bitmap6 = [4]uint32{}
+	nic.flags = 0
 	nic.mode = model.ModeSetup
 	e.stateMu.Unlock()
 
@@ -912,7 +920,7 @@ func (e *Engine) commitRawAndKernelLocked(nic *nicState, targetRaw map[uint64]mo
 }
 
 func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]model.Rule, targetMode model.NicMode) error {
-	newRefs, newMaskCounts, newBitmap, newMask6Counts, newBitmap6, err := compileRulesMap(targetRaw)
+	newRefs, newMaskCounts, newBitmap, newMask6Counts, newBitmap6, newFlags, err := compileRulesMap(targetRaw)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
@@ -1004,6 +1012,7 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 	}
 	oldBitmap := nic.bitmap
 	oldBitmap6 := nic.bitmap6
+	oldFlags := nic.flags
 
 	// 步骤 1：先写入新增的地址 ID 到 addr_id_map / addr6_id_map。
 	for ak, id := range pendingAddrs {
@@ -1040,7 +1049,7 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		})
 	}
 
-	// 步骤 3：置位双栈新增掩码位图或切换目标模式（保证旧规则摘除前新规则已就绪）。
+	// 步骤 3：置位双栈新增掩码位图、通配协议开关或切换目标模式（保证旧规则摘除前新规则已就绪）。
 	unionBitmap := oldBitmap | newBitmap
 	unionBitmap6 := [4]uint32{
 		oldBitmap6[0] | newBitmap6[0],
@@ -1048,36 +1057,41 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 		oldBitmap6[2] | newBitmap6[2],
 		oldBitmap6[3] | newBitmap6[3],
 	}
+	unionFlags := oldFlags | newFlags
 	curKernelBitmap := oldBitmap
 	curKernelBitmap6 := oldBitmap6
+	curKernelFlags := oldFlags
 	curKernelMode := oldBPFMode
-	if unionBitmap != oldBitmap || unionBitmap6 != oldBitmap6 || targetBPFMode != oldBPFMode {
-		if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: targetBPFMode, MaskBitmap: unionBitmap, Mask6Bitmap: unionBitmap6}); err != nil {
+	if unionBitmap != oldBitmap || unionBitmap6 != oldBitmap6 || unionFlags != oldFlags || targetBPFMode != oldBPFMode {
+		if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: targetBPFMode, Flags: unionFlags, MaskBitmap: unionBitmap, Mask6Bitmap: unionBitmap6}); err != nil {
 			rollback()
 			return fmt.Errorf("update nic_state_map (enable new bits): %w", err)
 		}
 		prevMode := curKernelMode
+		prevFlags := curKernelFlags
 		prevBmp := curKernelBitmap
 		prevBmp6 := curKernelBitmap6
 		undo = append(undo, func() {
-			_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: prevMode, MaskBitmap: prevBmp, Mask6Bitmap: prevBmp6})
+			_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: prevMode, Flags: prevFlags, MaskBitmap: prevBmp, Mask6Bitmap: prevBmp6})
 		})
 		curKernelMode = targetBPFMode
+		curKernelFlags = unionFlags
 		curKernelBitmap = unionBitmap
 		curKernelBitmap6 = unionBitmap6
 	}
 
-	// 步骤 4：若需清除不再使用的掩码 bit，先更新 nic_state_map 清除位图 bit，再删下游规则。
-	if newBitmap != curKernelBitmap || newBitmap6 != curKernelBitmap6 {
-		if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: curKernelMode, MaskBitmap: newBitmap, Mask6Bitmap: newBitmap6}); err != nil {
+	// 步骤 4：若需清除不再使用的掩码 bit 或通配开关，先更新 nic_state_map 清除，再删下游规则。
+	if newBitmap != curKernelBitmap || newBitmap6 != curKernelBitmap6 || newFlags != curKernelFlags {
+		if err := e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: curKernelMode, Flags: newFlags, MaskBitmap: newBitmap, Mask6Bitmap: newBitmap6}); err != nil {
 			rollback()
 			return fmt.Errorf("update nic_state_map (clear old bits): %w", err)
 		}
 		prevMode := curKernelMode
+		prevFlags := curKernelFlags
 		prevBmp := curKernelBitmap
 		prevBmp6 := curKernelBitmap6
 		undo = append(undo, func() {
-			_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: prevMode, MaskBitmap: prevBmp, Mask6Bitmap: prevBmp6})
+			_ = e.maps.PutNicState(nic.ifindex, bpf.NicStateVal{Mode: prevMode, Flags: prevFlags, MaskBitmap: prevBmp, Mask6Bitmap: prevBmp6})
 		})
 	}
 
@@ -1175,6 +1189,7 @@ func (e *Engine) applyCompiledTransaction(nic *nicState, targetRaw map[uint64]mo
 	nic.bitmap = newBitmap
 	nic.mask6Counts = newMask6Counts
 	nic.bitmap6 = newBitmap6
+	nic.flags = newFlags
 	nic.mode = targetMode
 	nic.blacklistCount = bl
 	nic.whitelistCount = wl
@@ -1306,6 +1321,7 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 		snap.NicStates = append(snap.NicStates, KernelNicState{
 			Ifindex:     ifindex,
 			Mode:        mode,
+			Flags:       val.Flags,
 			MaskBitmap:  val.MaskBitmap,
 			Mask6Bitmap: val.Mask6Bitmap,
 		})
@@ -1315,12 +1331,13 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 	}
 
 	type rawRuleItem struct {
-		key      bpf.RuleLpmKey
-		dir      model.Direction
-		listType model.ListType
-		proto    model.Protocol
-		hitCount uint64
-		portMask uint32
+		key         bpf.RuleLpmKey
+		dir         model.Direction
+		listType    model.ListType
+		proto       model.Protocol
+		anyProtocol bool
+		hitCount    uint64
+		portMask    uint32
 	}
 	var rawRules []rawRuleItem
 	if err := e.maps.IterRules(func(key bpf.RuleLpmKey, val bpf.RuleLpmVal) bool {
@@ -1335,21 +1352,28 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 		if err != nil {
 			return true
 		}
-		proto, err := model.ProtocolFromBPF(key.Proto)
-		if err != nil {
-			return true
+		var proto model.Protocol
+		var anyProtocol bool
+		if key.Proto == bpf.ProtoAnyRule {
+			anyProtocol = true
+		} else {
+			proto, err = model.ProtocolFromBPF(key.Proto)
+			if err != nil {
+				return true
+			}
 		}
 		portMasklen := uint32(0)
 		if key.Prefixlen > bpf.RulePrefixHeadBits {
 			portMasklen = key.Prefixlen - bpf.RulePrefixHeadBits
 		}
 		rawRules = append(rawRules, rawRuleItem{
-			key:      key,
-			dir:      dir,
-			listType: lt,
-			proto:    proto,
-			hitCount: val.HitCount,
-			portMask: portMasklen,
+			key:         key,
+			dir:         dir,
+			listType:    lt,
+			proto:       proto,
+			anyProtocol: anyProtocol,
+			hitCount:    val.HitCount,
+			portMask:    portMasklen,
 		})
 		return true
 	}); err != nil {
@@ -1396,6 +1420,7 @@ func (e *Engine) DebugListKernelRules(ifindexFilter uint32) (KernelDebugSnapshot
 			ListType:    item.listType,
 			Direction:   item.dir,
 			Protocol:    item.proto,
+			AnyProtocol: item.anyProtocol,
 			AddrID:      item.key.AddrId,
 			Family:      rev.family,
 			PeerIP:      rev.hostIP,

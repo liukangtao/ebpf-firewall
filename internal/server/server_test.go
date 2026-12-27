@@ -1103,3 +1103,104 @@ func TestGRPCIPv6DualStackAndConntrackFamilyFilter(t *testing.T) {
 		t.Fatalf("expected IPv4 prioritized under limit=1 (with limit+1 probe), got (%+v, %v)", respLim, err)
 	}
 }
+
+func TestGRPCAnyProtocolValidationAndRoundTrip(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "efd-any-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	uds, err := AcquireUDSListener(filepath.Join(dir, "d.sock"), 0o600, filepath.Join(dir, "d.lock"))
+	if err != nil {
+		t.Fatalf("AcquireUDSListener: %v", err)
+	}
+	defer uds.Close()
+
+	eng := engine.New(config.DefaultDaemonConfig(), "v-any", newMemMaps(), memTC{}, nil, 1, 2, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer eng.Close()
+	srv := NewGRPCServer(eng)
+	go func() { _ = srv.Serve(uds.Listener) }()
+	defer srv.Stop()
+
+	conn, err := grpc.NewClient("unix://"+filepath.Join(dir, "d.sock"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "d.sock"))
+		}))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer conn.Close()
+	cli := firewallv1.NewFirewallServiceClient(conn)
+	ctx := context.Background()
+
+	if _, err := cli.AttachNic(ctx, &firewallv1.AttachNicRequest{Ifindex: 4, Mode: firewallv1.NicMode_NIC_MODE_BLACKLIST}); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+
+	// 1. 非法组合均应返回 InvalidArgument。
+	for name, bad := range map[string]*firewallv1.Rule{
+		"zero_proto_without_flag": {
+			RuleId: 1, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+		},
+		"any_with_proto": {
+			RuleId: 2, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			Protocol: uint32(model.ProtoUDP), AnyProtocol: true,
+		},
+		"any_with_port": {
+			RuleId: 3, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			AnyProtocol: true, DstPortStart: 53, DstPortEnd: 53,
+		},
+	} {
+		bs, _ := cli.BatchApplyRules(ctx)
+		_ = bs.Send(&firewallv1.BatchApplyRulesRequest{Ifindex: 4, UpsertRules: []*firewallv1.Rule{bad}, Commit: true})
+		if _, err := bs.CloseAndRecv(); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("%s: expected InvalidArgument, got %v", name, status.Code(err))
+		}
+	}
+
+	// 2. 合法 any_protocol 下发后，ListRules 与 DebugListKernelRules 应完整回显。
+	bs, err := cli.BatchApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("BatchApplyRules: %v", err)
+	}
+	if err := bs.Send(&firewallv1.BatchApplyRulesRequest{
+		Ifindex: 4,
+		UpsertRules: []*firewallv1.Rule{
+			{
+				RuleId: 10, Ifindex: 4, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+				Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000000, Prefixlen: 24,
+				AnyProtocol: true,
+			},
+		},
+		Commit: true,
+	}); err != nil {
+		t.Fatalf("BatchApplyRules Send: %v", err)
+	}
+	if _, err := bs.CloseAndRecv(); err != nil {
+		t.Fatalf("BatchApplyRules CloseAndRecv: %v", err)
+	}
+
+	ls, err := cli.ListRules(ctx, &firewallv1.ListRulesRequest{Ifindex: 4})
+	if err != nil {
+		t.Fatalf("ListRules: %v", err)
+	}
+	lr, err := ls.Recv()
+	if err != nil || len(lr.Rules) != 1 || !lr.Rules[0].AnyProtocol || lr.Rules[0].Protocol != 0 {
+		t.Fatalf("unexpected ListRules any_protocol resp: (%+v, %v)", lr, err)
+	}
+
+	ds, err := cli.DebugListKernelRules(ctx, &firewallv1.DebugListKernelRulesRequest{Ifindex: 4})
+	if err != nil {
+		t.Fatalf("DebugListKernelRules: %v", err)
+	}
+	dr, err := ds.Recv()
+	if err != nil || len(dr.NicStates) != 1 || dr.NicStates[0].Flags != uint32(bpf.NicFlagAnyV4Black) ||
+		len(dr.Entries) != 1 || !dr.Entries[0].AnyProtocol || dr.Entries[0].Protocol != 0 || dr.Entries[0].PortMasklen != 0 {
+		t.Fatalf("unexpected DebugListKernelRules any_protocol resp: (%+v, %v)", dr, err)
+	}
+}

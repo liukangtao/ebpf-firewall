@@ -99,6 +99,7 @@ struct pkt_ctx {
 	__u8   proto;
 	__u8   dir;
 	__u8   mode;
+	__u8   nic_flags;
 	__u8   tcp_closing;
 	__u8   family;
 	__u8   ip6_hop_limit;
@@ -679,6 +680,9 @@ static __always_inline int parse_packet_headers(struct __sk_buff *skb, struct pk
 	ctx->dst_ip  = ip->daddr;
 	ctx->peer_ip = (ctx->dir == DIR_INGRESS) ? ip->saddr : ip->daddr;
 	ctx->proto   = ip->protocol;
+	if (ctx->proto == IPPROTO_ANY_RULE) {
+		return PARSE_MALFORMED;
+	}
 
 	if ((void *)ip + ip_hdr_len > data_end) {
 		return PARSE_NEED_PULL;
@@ -805,14 +809,35 @@ static __noinline int check_masklen_rules(struct pkt_ctx *ctx, __u32 masklen, __
 		__sync_fetch_and_add(&bl_val->hit_count, 1);
 		return 1;
 	}
+	if (ctx->nic_flags & NIC_FLAG_ANY_V4_BLACK) {
+		rk.proto    = IPPROTO_ANY_RULE;
+		rk.dst_port = 0;
+		struct rule_lpm_val *bl_any = bpf_map_lookup_elem(&rule_lpm_map, &rk);
+		if (bl_any) {
+			__sync_fetch_and_add(&bl_any->hit_count, 1);
+			return 1;
+		}
+	}
 
 	if (check_wl) {
-		rk.meta = RULE_META(ctx->dir, LIST_WHITE);
+		rk.proto    = ctx->proto;
+		rk.meta     = RULE_META(ctx->dir, LIST_WHITE);
+		rk.dst_port = ctx->rule_l4_key;
 		struct rule_lpm_val *wl_val = bpf_map_lookup_elem(&rule_lpm_map, &rk);
 		if (wl_val) {
 			__sync_fetch_and_add(&wl_val->hit_count, 1);
 			ctx->wl_hit = 1;
 			return 2;
+		}
+		if (ctx->nic_flags & NIC_FLAG_ANY_V4_WHITE) {
+			rk.proto    = IPPROTO_ANY_RULE;
+			rk.dst_port = 0;
+			struct rule_lpm_val *wl_any = bpf_map_lookup_elem(&rule_lpm_map, &rk);
+			if (wl_any) {
+				__sync_fetch_and_add(&wl_any->hit_count, 1);
+				ctx->wl_hit = 1;
+				return 2;
+			}
 		}
 	}
 
@@ -849,14 +874,35 @@ static __noinline int check_masklen_rules_v6(struct pkt_ctx *ctx, __u32 masklen,
 		__sync_fetch_and_add(&bl_val->hit_count, 1);
 		return 1;
 	}
+	if (ctx->nic_flags & NIC_FLAG_ANY_V6_BLACK) {
+		rk.proto    = IPPROTO_ANY_RULE;
+		rk.dst_port = 0;
+		struct rule_lpm_val *bl_any = bpf_map_lookup_elem(&rule_lpm_map, &rk);
+		if (bl_any) {
+			__sync_fetch_and_add(&bl_any->hit_count, 1);
+			return 1;
+		}
+	}
 
 	if (check_wl) {
-		rk.meta = RULE_META(ctx->dir, LIST_WHITE);
+		rk.proto    = ctx->proto;
+		rk.meta     = RULE_META(ctx->dir, LIST_WHITE);
+		rk.dst_port = ctx->rule_l4_key;
 		struct rule_lpm_val *wl_val = bpf_map_lookup_elem(&rule_lpm_map, &rk);
 		if (wl_val) {
 			__sync_fetch_and_add(&wl_val->hit_count, 1);
 			ctx->wl_hit = 1;
 			return 2;
+		}
+		if (ctx->nic_flags & NIC_FLAG_ANY_V6_WHITE) {
+			rk.proto    = IPPROTO_ANY_RULE;
+			rk.dst_port = 0;
+			struct rule_lpm_val *wl_any = bpf_map_lookup_elem(&rule_lpm_map, &rk);
+			if (wl_any) {
+				__sync_fetch_and_add(&wl_any->hit_count, 1);
+				ctx->wl_hit = 1;
+				return 2;
+			}
 		}
 	}
 
@@ -902,11 +948,12 @@ static __always_inline int process_packet(struct __sk_buff *skb, __u8 dir)
 	}
 
 	struct pkt_ctx ctx = {
-		.ifindex = ifindex,
-		.dir     = dir,
-		.mode    = nic->mode,
-		.family  = FAMILY_IPV4,
-		.wl_hit  = 0,
+		.ifindex   = ifindex,
+		.dir       = dir,
+		.mode      = nic->mode,
+		.nic_flags = nic->flags,
+		.family    = FAMILY_IPV4,
+		.wl_hit    = 0,
 	};
 	__u32 mask_bitmap = nic->mask_bitmap;
 	__u32 mask6_bm0 = nic->mask6_bitmap[0];

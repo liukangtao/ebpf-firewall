@@ -1,7 +1,7 @@
 # ebpf-firewall CLI 设计（`efctl`）
 
 > [!NOTE]
-> **文档状态**：V1 IPv4 命令树、退出码及 **IPv6 双栈解析与帮助提示规范均已入库实现**（通过单测与构建校验；真实 `efctl` + `efd` 二进制 IPv6 全命令链路 E2E 待补充）  
+> **文档状态**：V1 IPv4 命令树、退出码、**IPv6 双栈解析、协议通配（`--proto any` / `ANY_FLAGS`）与帮助提示规范均已入库实现**（通过单测与构建校验；真实 `efctl` + `efd` 二进制全命令链路 E2E 待宿主机复跑）<br>
 > 本文档明确命令行客户端 `efctl`（源码目录 `cmd/cli/`）的架构边界、网卡名屏蔽 `ifindex` 的双向转换规则、`spf13/cobra` 树形子命令及 Flag 清单、纯文本防刷屏展示规范与 `0 ~ 5` 退出码体系。
 
 ---
@@ -39,7 +39,7 @@
   - **IPv6 支持**：`--cidr` 自动识别 IPv4 与 IPv6（如 `2001:db8::/32`、`::/0`；省略掩码默认 `/128`；**不支持带网卡区域标识的 IPv6 地址**，如 `fe80::1%eth0` 会报语法错），不新增命令层级；IPv6 地址转为 16B 大端网络序 `bytes` 下发；展示时自动按地址族还原为 `IP/Masklen` 文本。
   - **IPv4 映射地址规则**：输入合法的 IPv4 映射 IPv6 地址（`::ffff:...`）时——单地址或前 96 位匹配 `::ffff:0:0/96` 且掩码 **`≥ /96`**（如 `::ffff:192.0.2.1` → `192.0.2.1/32`、`::ffff:192.0.2.0/120` → `192.0.2.0/24`、`::ffff:0:0/96` → `0.0.0.0/0`）无损转为 **IPv4**（后续 `efctl rule list` 将展示为 IPv4）；掩码 **`< /96`**（如 `::ffff:0:0/64`，已覆盖非映射 IPv6 地址）**保留为 IPv6** 并按 CIDR 规则清零主机位（规范化为 `::/64`）。
 - **目的端口 / ICMP Type/Code 解析**：`--dport` 支持单端口（如 `80`）、闭区间（如 `1000-2000`）或全端口通配关键字（`0-65535` / `any`）。带端口协议（`tcp`/`udp`/`sctp`/`dccp`/`udplite`）必填 `--dport`；`icmp`/`icmpv6` 可选 `--icmp-type <0-255>` 与 `--icmp-code <0-255>`（传 `--icmp-code` 须同时传 `--icmp-type`，且不可与 `--dport` 同传，如白名单放行 NDP `133~136` 及 `PTB=2`）；其他无端口协议（`gre`、`47` 等）可省略 `--dport`。
-- **协议号与展示翻译**：控制面 Proto 仅传递标准 IANA 协议号（`1~255`），由 CLI 负责双向转换：输入 `--proto` 支持常见协议名（`tcp`/`udp`/`icmp`/`icmpv6`/`sctp`/`dccp`/`udplite`/`gre`/`esp`/`ah`/`igmp`/`egp`/`ospf`/`vrrp`/`ipip`）或数字协议号（`1~255`）；输出展示时，已知协议翻译为名称，未命名协议号直接显示数字（如 `200`）。
+- **协议号与展示翻译**：控制面 Proto 仅传递标准 IANA 协议号（`1~255`）及显式 `any_protocol` 开关，由 CLI 负责双向转换：输入 `--proto` 支持 **`any`**（全协议通配，不可与 `--dport` 或 `--icmp-type/--icmp-code` 同传）、常见协议名（`tcp`/`udp`/`icmp`/`icmpv6`/`sctp`/`dccp`/`udplite`/`gre`/`esp`/`ah`/`igmp`/`egp`/`ospf`/`vrrp`/`ipip`）或数字协议号（`1~255`）；输出展示时，`any_protocol=true` 显示为 `any`（匹配列显示 `-`），已知协议翻译为名称，未命名协议号直接显示数字（如 `200`）。
 - **⚠ CLI 帮助信息强提示**：已在 `efctl nic attach`、`efctl nic mode`、`efctl rule set` 的帮助说明（`Long` / Flag 说明）中醒目提示：**IPv6 与 IPv4 严格对称管控，白名单模式下 `ICMPv6(58)` 不会自动放行，可通过 `--icmp-type` 精确放行 NDP（`133~136`）及 `PTB(2)` 避免断网（NDP `133~137` 强制校验 `Hop Limit == 255`）。**
 
 ---
@@ -79,11 +79,11 @@ flowchart LR
 | **`efctl nic attach`** | `AttachNic` | `--nic <name>` | `--mode <mode>`<br>`--swap-direction` | 挂载指定网卡，未指定 `--mode` 时默认设为建设模式 `setup`；`--mode` 可选值：`setup`、`blacklist-test`、`whitelist-test`、`blacklist`、`whitelist`（双栈共用）；`--swap-direction`（默认 `false`）用于显式互换 `ingress`/`egress` 入口，解决宿主机挂载容器 `veth` 时收发与规则对端 IP 相反的问题；帮助信息提示白名单模式需显式放行 `ICMPv6(58)` |
 | **`efctl nic detach`** | `DetachNic` | `--nic <name>` | 无 | 卸载指定网卡，摘除本程序 `clsact` 挂载并清理该网卡内存与内核全部规则 |
 | **`efctl nic mode`** | `SetNicMode` | `--nic <name>`<br>`--mode <mode>` | 无 | 在 5 种运行模式间切换（切入 `setup` 仅清内核 Map 规则、内存保留；切出 `setup` 自动将内存规则事务写入内核 Map）；帮助信息提示切入 `whitelist` 需显式放行 `ICMPv6(58)` 防 NDP 断网 |
-| **`efctl rule set`** | `BatchApplyRules` | `--nic <name>`<br>`--id <uint64>`<br>`--list <black\|white>`<br>`--dir <ingress\|egress>`<br>`--cidr <ip[/len]>`<br>`--proto <name\|1-255>` | `--dport <port\|start-end\|any>`<br>`--icmp-type <0-255>`<br>`--icmp-code <0-255>` | **单条新增或同 ID 覆盖**：在指定网卡上写入单条原始规则（带端口协议必填 `--dport` 且支持 `any`；`icmp`/`icmpv6` 支持可选 `--icmp-type` 及 `--icmp-code`，不可与 `--dport` 同传；`--cidr` 自动识别 v4/v6 及映射地址规则，帮助信息提示白名单按需放行 NDP `133~136` 及 `PTB(2)`）。通过单帧流式提交（`commit=true`）发送，同网卡同 `Rule ID` 全局唯一（不区分 v4/v6） |
+| **`efctl rule set`** | `BatchApplyRules` | `--nic <name>`<br>`--id <uint64>`<br>`--list <black\|white>`<br>`--dir <ingress\|egress>`<br>`--cidr <ip[/len]>`<br>`--proto <any\|name\|1-255>` | `--dport <port\|start-end\|any>`<br>`--icmp-type <0-255>`<br>`--icmp-code <0-255>` | **单条新增或同 ID 覆盖**：在指定网卡上写入单条原始规则（`--proto any` 表示全协议通配，不可与 `--dport` 或 `--icmp-type/--icmp-code` 同传；带端口协议必填 `--dport` 且支持 `any`；`icmp`/`icmpv6` 支持可选 `--icmp-type` 及 `--icmp-code`，不可与 `--dport` 同传；`--cidr` 自动识别 v4/v6 及映射地址规则，帮助信息提示白名单按需放行 NDP `133~136` 及 `PTB(2)`）。通过单帧流式提交（`commit=true`）发送，同网卡同 `Rule ID` 全局唯一（不区分 v4/v6） |
 | **`efctl rule del`** | `BatchApplyRules` | `--nic <name>`<br>`--id <uint64>` | 无 | 按 `Rule ID` 删除指定网卡的单条规则 |
-| **`efctl rule list`** | `ListRules` | `--nic <name>` | `--list <black\|white>`<br>`--dir <ingress\|egress>`<br>`--limit <N>`（默认 `100`）<br>`--all` | 查看守护进程持有的**原始下发规则**（含建设模式暂存规则；`DPORT/ICMP` 列展示端口或 `type=T` / `type=T,code=C`；暂不支持 `--family` 过滤）；默认最多显示 100 条防刷屏 |
+| **`efctl rule list`** | `ListRules` | `--nic <name>` | `--list <black\|white>`<br>`--dir <ingress\|egress>`<br>`--limit <N>`（默认 `100`）<br>`--all` | 查看守护进程持有的**原始下发规则**（含建设模式暂存规则；`PROTO` 列展示 `any` 或协议名/号，`DPORT/ICMP` 列展示端口、`type=T` / `type=T,code=C` 或 `-`；暂不支持 `--family` 过滤）；默认最多显示 100 条防刷屏 |
 | **`efctl log watch`** | `SubscribeBlockLogs` | 无 | `--nic <name>` | 实时流式输出测试模式双栈阻断日志（时间戳、网卡名、方向、模式、原因、协议、源/目的端点，不含 `Rule ID` 与独立地址族字段；IPv6 端点显示为 `[IPv6]:port`，无端口协议仍打印 `:0`；暂不支持 `--family` 过滤）；不指定 `--nic` 时订阅全部已挂载网卡，`Ctrl+C` 优雅退出 |
-| **`efctl debug kernel-rules`** | `DebugListKernelRules` | 无 | `--nic <name>`<br>`--limit <N>`（默认 `100`）<br>`--all` | **调试专用**：直读内核 eBPF Map，先展示对应网卡内核状态——**IPv4 仍为十六进制 `MASK_BITMAP`，新增的 `IPV6_MASKS` 列展示为已启用掩码列表（如 `/48,/64,/128`，为空时显示 `-`）**——再列举拆编后的实际内核条目（IP 掩码、`AddrID`、端口或 `any/0` / `type=T/8` / `type=T,code=C/16` 前缀及内核 `hit_count`；暂不支持 `--family` 过滤） |
+| **`efctl debug kernel-rules`** | `DebugListKernelRules` | 无 | `--nic <name>`<br>`--limit <N>`（默认 `100`）<br>`--all` | **调试专用**：直读内核 eBPF Map，先展示对应网卡内核状态——**IPv4 为十六进制 `MASK_BITMAP`，`IPV6_MASKS` 列展示已启用掩码列表（如 `/48,/64,/128`，为空时显示 `-`），`ANY_FLAGS` 列展示已启用的协议通配开关（如 `v4-black,v6-white`，为空时显示 `-`）**——再列举拆编后的实际内核条目（IP 掩码、`AddrID`、`PROTO` 显示 `any` 或协议名/号、端口或 `any/0` / `type=T/8` / `type=T,code=C/16` 前缀及内核 `hit_count`；暂不支持 `--family` 过滤） |
 | **`efctl debug conntrack`** | `DebugListConntrack` | 无 | `--nic <name>`<br>`--proto <name\|1-255>`<br>`--family <v4\|v6>`<br>`--limit <N>`（默认 `100`）<br>`--all` | **调试专用**：直读内核 `conntrack_map` / `conntrack6_map`（未指定 `--family` 时先扫 v4、未满 `limit` 再扫 v6；⚠ IPv4 连接达到 `limit` 时不会展示 IPv6，查 IPv6 请显式加 `--family v6`），展示归一化双向连接端点（带端口 IPv6 显示为 `[IPv6]:port`，无端口协议仅显示 IP）、协议、状态（`active`/`closing`）、空闲时长与剩余 TTL；默认 `--limit 100` 由服务端提前停扫防大容量表全量读出 |
 
 ---

@@ -98,6 +98,9 @@ message Rule {
   optional uint32 icmp_type = 12;
   // icmp_code 为可选 ICMP/ICMPv6 Code（0~255）；仅当同时设置 icmp_type 时允许指定。
   optional uint32 icmp_code = 13;
+  // any_protocol 为 true 时表示匹配全部合法上层协议（1~255），此时 protocol 必须为 0，
+  // 且禁止设置目的端口范围或 icmp_type/icmp_code。使用独立布尔字段防止 proto3 缺省值 0 误触发通配。
+  bool any_protocol = 14;
 }
 
 message NicInfo {
@@ -219,6 +222,8 @@ message KernelNicState {
   uint32 mask_bitmap = 3;
   // ipv6_mask_bitmap 固定 4 个 uint32，对齐内核 mask6_bitmap[4]（[0]=/1~/32 … [3]=/97~/128，每段 bit 0 为最小掩码、bit 31 为最大掩码）。
   repeated uint32 ipv6_mask_bitmap = 4;
+  // flags 对应内核 nic_state_val.flags（bit0=v4黑通配, bit1=v4白通配, bit2=v6黑通配, bit3=v6白通配）。
+  uint32 flags = 5;
 }
 
 message KernelRuleEntry {
@@ -236,6 +241,8 @@ message KernelRuleEntry {
   uint64 hit_count = 10;
   IpFamily family = 11;
   bytes peer_ip_v6 = 12;
+  // any_protocol 为 true 时表示该内核条目为协议通配规则（内核 proto=0，端口前缀 0/0）。
+  bool any_protocol = 13;
 }
 
 message DebugListKernelRulesResponse {

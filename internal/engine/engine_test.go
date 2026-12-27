@@ -1458,3 +1458,199 @@ func TestICMPTypeCodeCompileOverlapAndDebug(t *testing.T) {
 		t.Fatalf("missing expected ICMPv6 kernel prefixes: gotType8=%v gotTC16=%v entries=%+v", gotType8, gotTC16, snap.Entries)
 	}
 }
+
+func TestAnyProtocolFlagsRollbackAndDebug(t *testing.T) {
+	eng, maps, _ := newTestEngine()
+	defer eng.Close()
+
+	ctx := context.Background()
+	if _, err := eng.AttachNic(ctx, 2, model.ModeBlacklist); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+	ip6 := [16]byte{0x20, 0x01, 0x0d, 0xb8}
+
+	// 1. 添加 v4 黑通配 + v6 白通配 + v4 TCP 具体规则，核验 flags 与 DebugListKernelRules。
+	_, err := eng.BatchApplyRules(ctx, 2, []model.Rule{
+		{
+			RuleID: 1, Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+			Family: model.FamilyIPv4, PeerIP: 0x0A000000, PrefixLen: 24, AnyProtocol: true,
+		},
+		{
+			RuleID: 2, Ifindex: 2, ListType: model.ListWhitelist, Direction: model.DirIngress,
+			Family: model.FamilyIPv6, PeerIPv6: ip6, PrefixLen: 32, AnyProtocol: true,
+		},
+		{
+			RuleID: 3, Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+			Family: model.FamilyIPv4, PeerIP: 0x0A000001, PrefixLen: 32, Protocol: model.ProtoTCP,
+			DstPortStart: 80, DstPortEnd: 80,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("BatchApplyRules any: %v", err)
+	}
+
+	wantFlags := bpf.NicFlagAnyV4Black | bpf.NicFlagAnyV6White
+	if st := maps.nicStates[2]; st.Flags != wantFlags {
+		t.Fatalf("nic_state_val.Flags = %#x, want %#x", st.Flags, wantFlags)
+	}
+	snap, err := eng.DebugListKernelRules(2)
+	if err != nil || len(snap.NicStates) != 1 || snap.NicStates[0].Flags != wantFlags {
+		t.Fatalf("DebugListKernelRules nic state mismatch: snap=%+v err=%v", snap.NicStates, err)
+	}
+	var gotAnyV4, gotAnyV6 bool
+	for _, e := range snap.Entries {
+		if e.AnyProtocol && e.Family == model.FamilyIPv4 && e.Protocol == 0 && e.PortMasklen == 0 && e.DstPort == 0 {
+			gotAnyV4 = true
+		}
+		if e.AnyProtocol && e.Family == model.FamilyIPv6 && e.Protocol == 0 && e.PortMasklen == 0 && e.DstPort == 0 {
+			gotAnyV6 = true
+		}
+	}
+	if !gotAnyV4 || !gotAnyV6 {
+		t.Fatalf("missing any-protocol kernel entries: v4=%v v6=%v entries=%+v", gotAnyV4, gotAnyV6, snap.Entries)
+	}
+
+	// 2. 删除最后一条 v4 any 规则时注入 DelRule 失败，验证 flags 完整回滚。
+	maps.mu.Lock()
+	maps.failDelRuleAt = maps.delRuleCalls + 1
+	maps.mu.Unlock()
+	if _, err := eng.BatchApplyRules(ctx, 2, nil, []uint64{1}); err == nil {
+		t.Fatal("expected injected DelRule failure")
+	}
+	maps.mu.Lock()
+	maps.failDelRuleAt = 0
+	maps.mu.Unlock()
+	if st := maps.nicStates[2]; st.Flags != wantFlags {
+		t.Fatalf("Flags after rollback = %#x, want %#x", st.Flags, wantFlags)
+	}
+
+	// 3. 模式切换到 whitelist 时应保留 Flags。
+	if _, err := eng.SetNicMode(ctx, 2, model.ModeWhitelist); err != nil {
+		t.Fatalf("SetNicMode whitelist: %v", err)
+	}
+	if st := maps.nicStates[2]; st.Flags != wantFlags || st.Mode != bpf.ModeWhitelist {
+		t.Fatalf("Flags/Mode lost on mode switch: %+v", st)
+	}
+
+	// 4. 正常删除 v4 any 后仅清 v4-black，保留 v6-white 与 IPv4 /32 具体规则掩码位。
+	if _, err := eng.BatchApplyRules(ctx, 2, nil, []uint64{1}); err != nil {
+		t.Fatalf("delete rule 1: %v", err)
+	}
+	if st := maps.nicStates[2]; st.Flags != bpf.NicFlagAnyV6White || st.MaskBitmap != (1<<31) {
+		t.Fatalf("unexpected nic state after deleting v4 any: %+v", st)
+	}
+
+	// 5. 切回 setup 应清零全部 Flags（保留原始规则）。
+	if _, err := eng.SetNicMode(ctx, 2, model.ModeSetup); err != nil {
+		t.Fatalf("SetNicMode setup: %v", err)
+	}
+	if st := maps.nicStates[2]; st.Flags != 0 || st.MaskBitmap != 0 {
+		t.Fatalf("expected Flags/MaskBitmap cleared in setup, got %+v", st)
+	}
+	raw, err := eng.ListRules(2, 0, 0)
+	if err != nil || len(raw) != 2 {
+		t.Fatalf("expected 2 retained raw rules in setup, got (%d, %v)", len(raw), err)
+	}
+
+	// 6. 从 setup 重新激活时应恢复 v6-white flag。
+	if _, err := eng.SetNicMode(ctx, 2, model.ModeBlacklist); err != nil {
+		t.Fatalf("SetNicMode blacklist: %v", err)
+	}
+	if st := maps.nicStates[2]; st.Flags != bpf.NicFlagAnyV6White {
+		t.Fatalf("expected v6-white flag restored from setup, got %+v", st)
+	}
+}
+
+func TestAnyProtocolPutNicStateFailureRollback(t *testing.T) {
+	eng, maps, _ := newTestEngine()
+	defer eng.Close()
+
+	ctx := context.Background()
+	if _, err := eng.AttachNic(ctx, 2, model.ModeBlacklist); err != nil {
+		t.Fatalf("AttachNic: %v", err)
+	}
+	// 先写入一条具体 IPv4 TCP 规则作为基线。
+	baseRule := model.Rule{
+		RuleID: 1, Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+		Family: model.FamilyIPv4, PeerIP: 0x0A000001, PrefixLen: 32, Protocol: model.ProtoTCP,
+		DstPortStart: 80, DstPortEnd: 80,
+	}
+	if _, err := eng.BatchApplyRules(ctx, 2, []model.Rule{baseRule}, nil); err != nil {
+		t.Fatalf("BatchApplyRules baseline: %v", err)
+	}
+	baseState := maps.nicStates[2]
+	baseRulesLen := len(maps.rules)
+	baseAddrsLen := len(maps.addrIDs)
+
+	// 1. 首次启用通配规则（v4 黑 + v6 白）时注入 PutNicState 失败，验证 flags、位图、规则表、地址表与内存均零残留回滚。
+	ip6 := [16]byte{0x20, 0x01, 0x0d, 0xb8}
+	maps.mu.Lock()
+	maps.failPutNicAt = maps.putNicCalls + 1
+	maps.mu.Unlock()
+	_, err := eng.BatchApplyRules(ctx, 2, []model.Rule{
+		{
+			RuleID: 2, Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+			Family: model.FamilyIPv4, PeerIP: 0x0A000100, PrefixLen: 24, AnyProtocol: true,
+		},
+		{
+			RuleID: 3, Ifindex: 2, ListType: model.ListWhitelist, Direction: model.DirEgress,
+			Family: model.FamilyIPv6, PeerIPv6: ip6, PrefixLen: 32, AnyProtocol: true,
+		},
+	}, nil)
+	if err == nil {
+		t.Fatal("expected injected PutNicState failure when enabling any_protocol flags")
+	}
+	maps.mu.Lock()
+	maps.failPutNicAt = 0
+	maps.mu.Unlock()
+
+	if st := maps.nicStates[2]; st != baseState {
+		t.Fatalf("nic_state_val mismatch after enable failure rollback: got %+v, want %+v", st, baseState)
+	}
+	if len(maps.rules) != baseRulesLen || len(maps.addrIDs) != baseAddrsLen || len(maps.addr6IDs) != 0 {
+		t.Fatalf("map residue after enable failure rollback: rules=%d(want %d) addr4=%d(want %d) addr6=%d(want 0)",
+			len(maps.rules), baseRulesLen, len(maps.addrIDs), baseAddrsLen, len(maps.addr6IDs))
+	}
+	if raw, err := eng.ListRules(2, 0, 0); err != nil || len(raw) != 1 || raw[0].RuleID != 1 {
+		t.Fatalf("raw rules mutated after rollback: (%+v, %v)", raw, err)
+	}
+
+	// 2. 撤除失败注入后重试应成功置位 flags。
+	if _, err := eng.BatchApplyRules(ctx, 2, []model.Rule{
+		{
+			RuleID: 2, Ifindex: 2, ListType: model.ListBlacklist, Direction: model.DirIngress,
+			Family: model.FamilyIPv4, PeerIP: 0x0A000100, PrefixLen: 24, AnyProtocol: true,
+		},
+		{
+			RuleID: 3, Ifindex: 2, ListType: model.ListWhitelist, Direction: model.DirEgress,
+			Family: model.FamilyIPv6, PeerIPv6: ip6, PrefixLen: 32, AnyProtocol: true,
+		},
+	}, nil); err != nil {
+		t.Fatalf("retry enabling any_protocol failed: %v", err)
+	}
+	wantFlags := bpf.NicFlagAnyV4Black | bpf.NicFlagAnyV6White
+	if st := maps.nicStates[2]; st.Flags != wantFlags {
+		t.Fatalf("Flags after retry = %#x, want %#x", st.Flags, wantFlags)
+	}
+
+	// 3. 删除最后一条 v4 any 触发清除 flag 时注入 PutNicState 失败，验证仍保留原 flags 与全部规则/地址。
+	rulesBeforeDel := len(maps.rules)
+	addr4BeforeDel := len(maps.addrIDs)
+	maps.mu.Lock()
+	maps.failPutNicAt = maps.putNicCalls + 1
+	maps.mu.Unlock()
+	if _, err := eng.BatchApplyRules(ctx, 2, nil, []uint64{2}); err == nil {
+		t.Fatal("expected injected PutNicState failure when clearing any_protocol flag")
+	}
+	maps.mu.Lock()
+	maps.failPutNicAt = 0
+	maps.mu.Unlock()
+
+	if st := maps.nicStates[2]; st.Flags != wantFlags {
+		t.Fatalf("Flags after clear failure rollback = %#x, want %#x", st.Flags, wantFlags)
+	}
+	if len(maps.rules) != rulesBeforeDel || len(maps.addrIDs) != addr4BeforeDel {
+		t.Fatalf("map residue after clear failure rollback: rules=%d(want %d) addr4=%d(want %d)",
+			len(maps.rules), rulesBeforeDel, len(maps.addrIDs), addr4BeforeDel)
+	}
+}

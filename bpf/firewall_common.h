@@ -69,16 +69,24 @@ struct l4_ports_hdr {
 #define RULE_PREFIX_HEAD_BITS 80U
 #define RULE_LOOKUP_PREFIXLEN (RULE_PREFIX_HEAD_BITS + 16U)
 
+#define IPPROTO_ANY_RULE 0U
+
+#define NIC_FLAG_ANY_V4_BLACK (1U << 0)
+#define NIC_FLAG_ANY_V4_WHITE (1U << 1)
+#define NIC_FLAG_ANY_V6_BLACK (1U << 2)
+#define NIC_FLAG_ANY_V6_WHITE (1U << 3)
+
 /* 硬件/软件双形态 VLAN 头结构（不依赖宿主机 linux/if_vlan.h） */
 struct vlan_hdr_uapi {
 	__be16 h_vlan_TCI;
 	__be16 h_vlan_encapsulated_proto;
 };
 
-/* 1. nic_state_map Value (24B: V1 8B + IPv6 128 位掩码位图 16B) */
+/* 1. nic_state_map Value (24B: mode 1B + flags 1B + pad 2B + IPv4 掩码位图 4B + IPv6 128 位掩码位图 16B) */
 struct nic_state_val {
 	__u8  mode;
-	__u8  pad[3];
+	__u8  flags;
+	__u8  pad[2];
 	__u32 mask_bitmap;
 	__u32 mask6_bitmap[4];
 };

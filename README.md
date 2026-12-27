@@ -66,10 +66,11 @@ sudo ./bin/efd --log-file stdout
 # 挂载网卡（默认进入建设模式 setup；宿主机挂容器 veth 可加 --swap-direction）
 sudo ./bin/efctl nic attach --nic eth0
 
-# 写入单条规则（同网卡内 Rule ID 全局唯一不区分 v4/v6，重复下发自动覆盖；--cidr 自动识别双栈，单地址或 ≥/96 的 ::ffff: 映射网段转为 IPv4、</96 保留为 IPv6；--proto 支持常用名称或 IANA 协议号 1-255，端口支持 any）
+# 写入单条规则（同网卡内 Rule ID 全局唯一不区分 v4/v6，重复下发自动覆盖；--cidr 自动识别双栈，单地址或 ≥/96 的 ::ffff: 映射网段转为 IPv4、</96 保留为 IPv6；--proto 支持 any、常用名称或 IANA 协议号 1-255，--proto any 不可与 --dport/--icmp-type/--icmp-code 同传，端口支持 any）
 sudo ./bin/efctl rule set --nic eth0 --id 1 --list black --dir ingress --cidr 10.0.0.0/24 --proto tcp --dport 80-443
 sudo ./bin/efctl rule set --nic eth0 --id 2 --list black --dir ingress --cidr 2001:db8::/32 --proto tcp --dport 443
 sudo ./bin/efctl rule set --nic eth0 --id 3 --list black --dir ingress --cidr 10.0.0.0/24 --proto gre
+sudo ./bin/efctl rule set --nic eth0 --id 7 --list black --dir ingress --cidr 192.0.2.0/24 --proto any
 # 注意：白名单模式下 ICMPv6(58) 不会自动放行，可通过 --icmp-type 精确放行 NDP（133~136）及 PTB（2）避免断网（NDP 133~137 强校 Hop Limit == 255）：
 # sudo ./bin/efctl rule set --nic eth0 --id 4 --list white --dir ingress --cidr ::/0 --proto icmpv6 --icmp-type 135
 # sudo ./bin/efctl rule set --nic eth0 --id 5 --list white --dir ingress --cidr ::/0 --proto icmpv6 --icmp-type 136
@@ -107,12 +108,12 @@ sudo ./bin/efctl log watch --nic eth0
 
 ## 当前状态
 
-核心架构与 **IPv4/IPv6 双栈扩展** 已实现并入库，在 `x86_64`（Linux 内核 `7.3.0`）环境完成了 `CGO_ENABLED=0` 静态构建、全套 `-race` 单元测试、隔离 `netns` 全链路 E2E 验收以及双栈 20 万规则规模压测。**2026-12-21 完成特权回归：E2E `14/14`（`37.136s`）、原有 scale `6/6`（`38.067s`）与新增 IPv6 持续吞吐用例（`35.240s`）均通过**：
+核心架构、**IPv4/IPv6 双栈扩展** 与 **协议通配（`any`）** 已实现并入库，在 `x86_64`（Linux 内核 `7.3.0`）环境完成了 `CGO_ENABLED=0` 静态构建、全套 `-race` 单元测试、隔离容器内核 E2E 验收以及双栈 20 万规则规模压测。**2026-12-25 完成当时 7 项 `scale` 套件回归（`7/7`，`75.118s`，详见[性能对比测试报告](./docs/性能对比测试报告.md)）；2026-12-27 完成 17 项非 `go build` 内核 E2E 验收**：
 
-- **20 万规则压测（`Linux 7.3.0`，新增吞吐用例前的 6 项全部通过）**：IPv6（同进程隔离 `veth`，`IFA_F_NODAD`）简单 `/128` 同步 `1,194.9 ms`、流式 `ListRules` `92.4 ms`、1,000 条增量改删 `162.5 ms`、混合规则同步 `827.8 ms`（IPv4 独立 `efd` 进程简单同步 `1,153.1 ms`、查询 `77.5 ms`、混合 `802.8 ms`、`56B` 阻断日志 2 万条突发 `78.4~80.0 ms`）。
-- **IPv6 持续吞吐（临时三 netns + 双 veth，零丢包）**：无防火墙 `1.923 Mpps`、建设模式 `1.841 Mpps`（95.7%）、1024 条端口规则新连接 `1.537 Mpps`（80.0%）、已建立连接 `1.775 Mpps`（92.3%）、10 万无关规则新连接 `1.444 Mpps`（75.1%）、1/6 层扩展头 `1.411/1.294 Mpps`、ICMPv6 Type/Code `1.652 Mpps`。
+- **20 万规则压测（`Linux 7.3.0`，2026-12-25 报告）**：IPv6（同进程隔离 `veth`，`IFA_F_NODAD`）简单 `/128` 同步 `1,256.5 ms`、流式 `ListRules` `90.5 ms`、1,000 条增量改删 `169.7 ms`、混合规则同步 `885.1 ms`（IPv4 独立 `efd` 进程简单同步 `1,258.8 ms`、查询 `84.5 ms`、混合 `855.6 ms`、RSS 高水位 `190.4 MiB`、`56B` 阻断日志 2 万条突发 `81.6~82.2 ms`）。
+- **IPv6 持续吞吐（2026-12-25，临时三 netns + 双 veth，零丢包）**：无防火墙 `1.928 Mpps`、建设模式 `1.798 Mpps`（93.3%）、1024 条端口规则新连接 `1.541 Mpps`（79.9%）、已建立连接 `1.723 Mpps`（89.4%）、10 万无关规则新连接 `1.470 Mpps`（76.2%）、1/6 层扩展头 `1.441/1.331 Mpps`、ICMPv6 Type/Code `1.671 Mpps`。
 - **连接表预分配内存实测（`vmalloc`）**：`conntrack_map`（默认 `524,288`）约 **`52.001 MiB`**，`conntrack6_map`（默认 `262,144`）约 **`32.001 MiB`**，双栈默认合计 **`84.002 MiB`**（可通过 `--ct-map-size` / `--ct6-map-size` 调整）。
-- **已知策略与未验证边界**：`ICMP(1)`/`ICMPv6(58)` 已支持 `Type/Code` 细粒度匹配（复用规则表 16 位前缀、跳过连接表、NDP `133~137` 强制校验 `Hop Limit == 255`）；Verifier 加载经 7 个 `__noinline` 子函数收敛后约 `1.44s`。IPv6 慢路径已覆盖 RFC 7045 标准扩展头（`0`/`43`/`51`/`60`/`135`/`139`/`140` 穿透、`253`/`254` 实验头失败关闭，`200` 等自定义上层协议保持正常；`Mobility(135)` 若 `Payload Proto=59` 会按 `59` 裁决）；IPv6 分片（`44`，含原子分片）一律走分片策略；`linux/arm64` 仅完成纯静态交叉编译（`make build-arm64`），暂未在 ARM64 实机运行；**Linux `5.2`/`5.4` 旧内核 Verifier** 尚未实机复测；`addr6_id_map` 溢出零残留回滚已在 `TestIPv6DataPlaneAndExtHeadersE2E` 内核直调路径验证（未补 gRPC + 真实 `veth` 外壳）；真实 `veth` 白名单 NDP/DAD/RS/RA/PMTU、IPv6/扩展头 Fuzz 及双栈同时各 20 万共享 `rule_lpm_map` 压测待补。`efctl debug conntrack --family` 已通过单测与编译校验，`conntrack6_map` 内核查询已通过 E2E 实测。
+- **已知策略与未验证边界**：已支持**协议通配（`--proto any` / `any_protocol=true`）**（复用 `nic_state_val` 原空闲 1B 存 4 个按族/名单开关及 `rule_lpm_map` 内部 `proto=0` 键，IPv4 `protocol=0` 报文判畸形；**未配置通配规则时零额外查表**，启用后同族地址命中但具体协议未命中时多查 1 次规则树，单包基准 IPv4 `+19.6 ns/pkt`、IPv6 `+30.4 ns/pkt`；2026-12-27 在无外网隔离特权容器 Linux `7.3.0` 通过共 **17 项**非 `go build` 内核 E2E（含 `TestAnyProtocolDataPlaneE2E` `2.94s`（覆盖双栈黑/白 `any`、`egress`、`0.0.0.0/0` 与 `::/0`）、`TestAnyProtocolLookupOverheadE2E` `3.05s`、`TestIPv6WhitelistRealVethNDPAndPMTUE2E` `7.45s` 与 `TestIPv6ExtHeaderRandomizedFuzzE2E` `3.15s`）；2 个需容器内 `go build` 的 CLI 生命周期 E2E 待宿主机 `sudo make test-e2e` 复跑）。`ICMP(1)`/`ICMPv6(58)` 已支持 `Type/Code` 细粒度匹配（复用规则表 16 位前缀、跳过连接表、NDP `133~137` 强制校验 `Hop Limit == 255`）；合入协议通配后 `firewall_bpfel.o` 为 `113,064 B`，Linux `7.3.0` 纯 `bpf.Load` 实测 **`2.929s`**（双栈初版 7 个 `__noinline` 优化时为 `1.44s`）。IPv6 慢路径已覆盖 RFC 7045 标准扩展头（`0`/`43`/`51`/`60`/`135`/`139`/`140` 穿透、`253`/`254` 实验头失败关闭，`200` 等自定义上层协议保持正常；`Mobility(135)` 若 `Payload Proto=59` 会按 `59` 裁决）；IPv6 分片（`44`，含原子分片）一律走分片策略；`linux/arm64` 仅完成纯静态交叉编译（`make build-arm64`），暂未在 ARM64 实机运行；**Linux `5.2`/`5.4` 旧内核 Verifier** 尚未实机复测；`addr6_id_map` 溢出零残留回滚已在 `TestIPv6DataPlaneAndExtHeadersE2E` 内核直调路径验证。`efctl debug conntrack --family` 已通过单测与编译校验，`conntrack6_map` 内核查询已通过 E2E 实测。
 
 `make test-scale` 已纳入 IPv4/IPv6 20 万规则、全量查询、增量延迟、daemon 用户态内存、`--ct6-map-size` 预分配内存、阻断日志突发和 IPv6 持续吞吐测试，并统一输出 `PERF_METRIC`；吞吐用例可通过 `sudo make test-ipv6-throughput` 单独运行。特权测试与压测仅在真实执行后计为通过，单纯编译不替代实测。
 

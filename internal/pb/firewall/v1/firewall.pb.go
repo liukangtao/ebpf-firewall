@@ -307,7 +307,10 @@ type Rule struct {
 	// icmp_type 为可选 ICMP/ICMPv6 Type（0~255）；仅当 protocol 为 1(ICMP) 或 58(ICMPv6) 时允许设置，不设置表示匹配全部 Type/Code。
 	IcmpType *uint32 `protobuf:"varint,12,opt,name=icmp_type,json=icmpType,proto3,oneof" json:"icmp_type,omitempty"`
 	// icmp_code 为可选 ICMP/ICMPv6 Code（0~255）；仅当同时设置 icmp_type 时允许指定。
-	IcmpCode      *uint32 `protobuf:"varint,13,opt,name=icmp_code,json=icmpCode,proto3,oneof" json:"icmp_code,omitempty"`
+	IcmpCode *uint32 `protobuf:"varint,13,opt,name=icmp_code,json=icmpCode,proto3,oneof" json:"icmp_code,omitempty"`
+	// any_protocol 为 true 时表示匹配全部合法上层协议（1~255），此时 protocol 必须为 0，
+	// 且禁止设置目的端口范围或 icmp_type/icmp_code。使用独立布尔字段防止 proto3 缺省值 0 误触发通配。
+	AnyProtocol   bool `protobuf:"varint,14,opt,name=any_protocol,json=anyProtocol,proto3" json:"any_protocol,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -431,6 +434,13 @@ func (x *Rule) GetIcmpCode() uint32 {
 		return *x.IcmpCode
 	}
 	return 0
+}
+
+func (x *Rule) GetAnyProtocol() bool {
+	if x != nil {
+		return x.AnyProtocol
+	}
+	return false
 }
 
 type NicInfo struct {
@@ -1560,8 +1570,10 @@ type KernelNicState struct {
 	MaskBitmap uint32 `protobuf:"varint,3,opt,name=mask_bitmap,json=maskBitmap,proto3" json:"mask_bitmap,omitempty"`
 	// ipv6_mask_bitmap 固定 4 个 uint32，对齐内核 mask6_bitmap[4]（[0]=/1~/32 … [3]=/97~/128，每段 bit 0 为最小掩码、bit 31 为最大掩码）。
 	Ipv6MaskBitmap []uint32 `protobuf:"varint,4,rep,packed,name=ipv6_mask_bitmap,json=ipv6MaskBitmap,proto3" json:"ipv6_mask_bitmap,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// flags 对应内核 nic_state_val.flags（bit0=v4黑通配, bit1=v4白通配, bit2=v6黑通配, bit3=v6白通配）。
+	Flags         uint32 `protobuf:"varint,5,opt,name=flags,proto3" json:"flags,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *KernelNicState) Reset() {
@@ -1622,6 +1634,13 @@ func (x *KernelNicState) GetIpv6MaskBitmap() []uint32 {
 	return nil
 }
 
+func (x *KernelNicState) GetFlags() uint32 {
+	if x != nil {
+		return x.Flags
+	}
+	return 0
+}
+
 type KernelRuleEntry struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Ifindex   uint32                 `protobuf:"varint,1,opt,name=ifindex,proto3" json:"ifindex,omitempty"`
@@ -1633,11 +1652,13 @@ type KernelRuleEntry struct {
 	PeerIp    uint32 `protobuf:"fixed32,6,opt,name=peer_ip,json=peerIp,proto3" json:"peer_ip,omitempty"`
 	IpMasklen uint32 `protobuf:"varint,7,opt,name=ip_masklen,json=ipMasklen,proto3" json:"ip_masklen,omitempty"`
 	// 对于 ICMP(1)/ICMPv6(58)，dst_port 复用为 (icmp_type<<8)|icmp_code，port_masklen 取 0(全部)/8(仅 Type)/16(Type+Code)。
-	DstPort       uint32   `protobuf:"varint,8,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`
-	PortMasklen   uint32   `protobuf:"varint,9,opt,name=port_masklen,json=portMasklen,proto3" json:"port_masklen,omitempty"`
-	HitCount      uint64   `protobuf:"varint,10,opt,name=hit_count,json=hitCount,proto3" json:"hit_count,omitempty"`
-	Family        IpFamily `protobuf:"varint,11,opt,name=family,proto3,enum=firewall.v1.IpFamily" json:"family,omitempty"`
-	PeerIpV6      []byte   `protobuf:"bytes,12,opt,name=peer_ip_v6,json=peerIpV6,proto3" json:"peer_ip_v6,omitempty"`
+	DstPort     uint32   `protobuf:"varint,8,opt,name=dst_port,json=dstPort,proto3" json:"dst_port,omitempty"`
+	PortMasklen uint32   `protobuf:"varint,9,opt,name=port_masklen,json=portMasklen,proto3" json:"port_masklen,omitempty"`
+	HitCount    uint64   `protobuf:"varint,10,opt,name=hit_count,json=hitCount,proto3" json:"hit_count,omitempty"`
+	Family      IpFamily `protobuf:"varint,11,opt,name=family,proto3,enum=firewall.v1.IpFamily" json:"family,omitempty"`
+	PeerIpV6    []byte   `protobuf:"bytes,12,opt,name=peer_ip_v6,json=peerIpV6,proto3" json:"peer_ip_v6,omitempty"`
+	// any_protocol 为 true 时表示该内核条目为协议通配规则（内核 proto=0，端口前缀 0/0）。
+	AnyProtocol   bool `protobuf:"varint,13,opt,name=any_protocol,json=anyProtocol,proto3" json:"any_protocol,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1754,6 +1775,13 @@ func (x *KernelRuleEntry) GetPeerIpV6() []byte {
 		return x.PeerIpV6
 	}
 	return nil
+}
+
+func (x *KernelRuleEntry) GetAnyProtocol() bool {
+	if x != nil {
+		return x.AnyProtocol
+	}
+	return false
 }
 
 type DebugListKernelRulesResponse struct {
@@ -2068,7 +2096,7 @@ var File_firewall_v1_firewall_proto protoreflect.FileDescriptor
 
 const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\n" +
-	"\x1afirewall/v1/firewall.proto\x12\vfirewall.v1\"\xeb\x03\n" +
+	"\x1afirewall/v1/firewall.proto\x12\vfirewall.v1\"\x8e\x04\n" +
 	"\x04Rule\x12\x17\n" +
 	"\arule_id\x18\x01 \x01(\x04R\x06ruleId\x12\x18\n" +
 	"\aifindex\x18\x02 \x01(\rR\aifindex\x122\n" +
@@ -2085,7 +2113,8 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\n" +
 	"peer_ip_v6\x18\v \x01(\fR\bpeerIpV6\x12 \n" +
 	"\ticmp_type\x18\f \x01(\rH\x00R\bicmpType\x88\x01\x01\x12 \n" +
-	"\ticmp_code\x18\r \x01(\rH\x01R\bicmpCode\x88\x01\x01B\f\n" +
+	"\ticmp_code\x18\r \x01(\rH\x01R\bicmpCode\x88\x01\x01\x12!\n" +
+	"\fany_protocol\x18\x0e \x01(\bR\vanyProtocolB\f\n" +
 	"\n" +
 	"_icmp_typeB\f\n" +
 	"\n" +
@@ -2165,13 +2194,14 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	"\tsrc_ip_v6\x18\f \x01(\fR\asrcIpV6\x12\x1a\n" +
 	"\tdst_ip_v6\x18\r \x01(\fR\adstIpV6\"7\n" +
 	"\x1bDebugListKernelRulesRequest\x12\x18\n" +
-	"\aifindex\x18\x01 \x01(\rR\aifindex\"\x9f\x01\n" +
+	"\aifindex\x18\x01 \x01(\rR\aifindex\"\xb5\x01\n" +
 	"\x0eKernelNicState\x12\x18\n" +
 	"\aifindex\x18\x01 \x01(\rR\aifindex\x12(\n" +
 	"\x04mode\x18\x02 \x01(\x0e2\x14.firewall.v1.NicModeR\x04mode\x12\x1f\n" +
 	"\vmask_bitmap\x18\x03 \x01(\rR\n" +
 	"maskBitmap\x12(\n" +
-	"\x10ipv6_mask_bitmap\x18\x04 \x03(\rR\x0eipv6MaskBitmap\"\xaa\x03\n" +
+	"\x10ipv6_mask_bitmap\x18\x04 \x03(\rR\x0eipv6MaskBitmap\x12\x14\n" +
+	"\x05flags\x18\x05 \x01(\rR\x05flags\"\xcd\x03\n" +
 	"\x0fKernelRuleEntry\x12\x18\n" +
 	"\aifindex\x18\x01 \x01(\rR\aifindex\x122\n" +
 	"\tlist_type\x18\x02 \x01(\x0e2\x15.firewall.v1.ListTypeR\blistType\x124\n" +
@@ -2187,7 +2217,8 @@ const file_firewall_v1_firewall_proto_rawDesc = "" +
 	" \x01(\x04R\bhitCount\x12-\n" +
 	"\x06family\x18\v \x01(\x0e2\x15.firewall.v1.IpFamilyR\x06family\x12\x1c\n" +
 	"\n" +
-	"peer_ip_v6\x18\f \x01(\fR\bpeerIpV6\"\x92\x01\n" +
+	"peer_ip_v6\x18\f \x01(\fR\bpeerIpV6\x12!\n" +
+	"\fany_protocol\x18\r \x01(\bR\vanyProtocol\"\x92\x01\n" +
 	"\x1cDebugListKernelRulesResponse\x12:\n" +
 	"\n" +
 	"nic_states\x18\x01 \x03(\v2\x1b.firewall.v1.KernelNicStateR\tnicStates\x126\n" +

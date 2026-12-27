@@ -141,9 +141,14 @@ func toBPFRuleKey(ck model.CompiledKey, addrID uint32) (bpf.RuleLpmKey, error) {
 	if err != nil {
 		return bpf.RuleLpmKey{}, err
 	}
-	proto, err := ck.Protocol.ToBPF()
-	if err != nil {
-		return bpf.RuleLpmKey{}, err
+	var proto uint8
+	if ck.AnyProtocol {
+		proto = bpf.ProtoAnyRule
+	} else {
+		proto, err = ck.Protocol.ToBPF()
+		if err != nil {
+			return bpf.RuleLpmKey{}, err
+		}
 	}
 	return bpf.RuleLpmKey{
 		Prefixlen: bpf.RulePrefixHeadBits + uint32(ck.Port.MaskLen),
@@ -155,12 +160,29 @@ func toBPFRuleKey(ck model.CompiledKey, addrID uint32) (bpf.RuleLpmKey, error) {
 	}, nil
 }
 
+func anyProtocolFlagFor(ck model.CompiledKey) uint8 {
+	if !ck.AnyProtocol {
+		return 0
+	}
+	if ck.CIDR.Family == model.FamilyIPv6 {
+		if ck.ListType == model.ListWhitelist {
+			return bpf.NicFlagAnyV6White
+		}
+		return bpf.NicFlagAnyV6Black
+	}
+	if ck.ListType == model.ListWhitelist {
+		return bpf.NicFlagAnyV4White
+	}
+	return bpf.NicFlagAnyV4Black
+}
+
 func compileRulesMap(raw map[uint64]model.Rule) (
 	map[model.CompiledKey]uint64,
 	[33]uint64,
 	uint32,
 	[129]uint64,
 	[4]uint32,
+	uint8,
 	error,
 ) {
 	refs := make(map[model.CompiledKey]uint64)
@@ -168,15 +190,17 @@ func compileRulesMap(raw map[uint64]model.Rule) (
 	var bitmap uint32
 	var mask6Counts [129]uint64
 	var bitmap6 [4]uint32
+	var flags uint8
 
 	for _, r := range raw {
 		expanded, err := model.ExpandRule(r)
 		if err != nil {
-			return nil, maskCounts, 0, mask6Counts, bitmap6, err
+			return nil, maskCounts, 0, mask6Counts, bitmap6, 0, err
 		}
 		for _, ck := range expanded {
 			refs[ck]++
 			if refs[ck] == 1 {
+				flags |= anyProtocolFlagFor(ck)
 				ml := ck.CIDR.MaskLen
 				if ck.CIDR.Family == model.FamilyIPv6 {
 					mask6Counts[ml]++
@@ -188,5 +212,5 @@ func compileRulesMap(raw map[uint64]model.Rule) (
 			}
 		}
 	}
-	return refs, maskCounts, bitmap, mask6Counts, bitmap6, nil
+	return refs, maskCounts, bitmap, mask6Counts, bitmap6, flags, nil
 }

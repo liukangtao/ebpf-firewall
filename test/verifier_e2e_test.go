@@ -16,6 +16,7 @@ func TestKernelVerifierLoadAndOverrides(t *testing.T) {
 		t.Fatalf("RemoveMemlock: %v", err)
 	}
 
+	start := time.Now()
 	objs, err := bpf.Load(bpf.Options{
 		NicMapSize:      32,
 		CTMapSize:       1024,
@@ -31,6 +32,7 @@ func TestKernelVerifierLoadAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load eBPF objects into kernel verifier: %v", err)
 	}
+	t.Logf("bpf.Load elapsed=%s", time.Since(start).Round(time.Millisecond))
 	defer func() {
 		if err := objs.Close(); err != nil {
 			t.Errorf("close eBPF objects: %v", err)

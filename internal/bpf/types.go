@@ -25,6 +25,13 @@ const (
 	RulePrefixHeadBits  uint32 = 80
 	RuleLookupPrefixlen uint32 = 96
 
+	ProtoAnyRule uint8 = 0
+
+	NicFlagAnyV4Black uint8 = 1 << 0
+	NicFlagAnyV4White uint8 = 1 << 1
+	NicFlagAnyV6Black uint8 = 1 << 2
+	NicFlagAnyV6White uint8 = 1 << 3
+
 	FamilyIPv4 uint8 = 4
 	FamilyIPv6 uint8 = 6
 )

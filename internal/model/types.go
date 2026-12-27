@@ -543,6 +543,7 @@ type Rule struct {
 	PeerIPv6     [16]byte
 	PrefixLen    uint8
 	Protocol     Protocol
+	AnyProtocol  bool
 	DstPortStart uint16
 	DstPortEnd   uint16
 	HasICMPType  bool
@@ -569,7 +570,17 @@ func (r Rule) NormalizeAndValidate() (Rule, error) {
 	if !r.Direction.Valid() {
 		return Rule{}, fmt.Errorf("rule %d: invalid direction", r.RuleID)
 	}
-	if !r.Protocol.Valid() {
+	if r.AnyProtocol {
+		if r.Protocol != 0 {
+			return Rule{}, fmt.Errorf("rule %d: any_protocol conflicts with non-zero protocol %d", r.RuleID, r.Protocol)
+		}
+		if r.DstPortStart != 0 || r.DstPortEnd != 0 {
+			return Rule{}, fmt.Errorf("rule %d: any_protocol cannot set dst_port", r.RuleID)
+		}
+		if r.HasICMPType || r.HasICMPCode {
+			return Rule{}, fmt.Errorf("rule %d: any_protocol cannot set icmp_type/icmp_code", r.RuleID)
+		}
+	} else if !r.Protocol.Valid() {
 		return Rule{}, fmt.Errorf("rule %d: invalid protocol", r.RuleID)
 	}
 
@@ -607,6 +618,16 @@ func (r Rule) NormalizeAndValidate() (Rule, error) {
 		return Rule{}, fmt.Errorf("rule %d: invalid ip family %d", r.RuleID, out.Family)
 	}
 
+	if out.AnyProtocol {
+		out.Protocol = 0
+		out.DstPortStart = 0
+		out.DstPortEnd = 0
+		out.HasICMPType = false
+		out.ICMPType = 0
+		out.HasICMPCode = false
+		out.ICMPCode = 0
+		return out, nil
+	}
 	if !out.Protocol.HasPorts() {
 		out.DstPortStart = 0
 		out.DstPortEnd = 0
@@ -649,8 +670,12 @@ func (r Rule) ToProto() *firewallv1.Rule {
 		Family:       fam.ToProto(),
 		Prefixlen:    uint32(r.PrefixLen),
 		Protocol:     r.Protocol.ToProto(),
+		AnyProtocol:  r.AnyProtocol,
 		DstPortStart: uint32(r.DstPortStart),
 		DstPortEnd:   uint32(r.DstPortEnd),
+	}
+	if r.AnyProtocol {
+		pr.Protocol = 0
 	}
 	if fam == FamilyIPv6 {
 		pr.PeerIpV6 = append([]byte(nil), r.PeerIPv6[:]...)
@@ -689,9 +714,23 @@ func RuleFromProto(pr *firewallv1.Rule, streamIfindex uint32) (Rule, error) {
 	if err != nil {
 		return Rule{}, fmt.Errorf("rule %d: %w", pr.RuleId, err)
 	}
-	proto, err := ProtocolFromProto(pr.Protocol)
-	if err != nil {
-		return Rule{}, fmt.Errorf("rule %d: %w", pr.RuleId, err)
+	var proto Protocol
+	if pr.AnyProtocol {
+		if pr.Protocol != 0 {
+			return Rule{}, fmt.Errorf("rule %d: any_protocol conflicts with non-zero protocol %d", pr.RuleId, pr.Protocol)
+		}
+		if pr.DstPortStart != 0 || pr.DstPortEnd != 0 {
+			return Rule{}, fmt.Errorf("rule %d: any_protocol cannot set dst_port", pr.RuleId)
+		}
+		if pr.IcmpType != nil || pr.IcmpCode != nil {
+			return Rule{}, fmt.Errorf("rule %d: any_protocol cannot set icmp_type/icmp_code", pr.RuleId)
+		}
+	} else {
+		var err error
+		proto, err = ProtocolFromProto(pr.Protocol)
+		if err != nil {
+			return Rule{}, fmt.Errorf("rule %d: %w", pr.RuleId, err)
+		}
 	}
 	if pr.DstPortStart > 65535 || pr.DstPortEnd > 65535 {
 		return Rule{}, fmt.Errorf("rule %d: port out of [0, 65535]", pr.RuleId)
@@ -766,6 +805,7 @@ func RuleFromProto(pr *firewallv1.Rule, streamIfindex uint32) (Rule, error) {
 		PeerIPv6:     ip6,
 		PrefixLen:    uint8(pr.Prefixlen),
 		Protocol:     proto,
+		AnyProtocol:  pr.AnyProtocol,
 		DstPortStart: uint16(pr.DstPortStart),
 		DstPortEnd:   uint16(pr.DstPortEnd),
 		HasICMPType:  hasICMPType,
@@ -998,4 +1038,25 @@ func ParsePortRange(s string) (uint16, uint16, error) {
 		return 0, 0, fmt.Errorf("port range start (%d) > end (%d)", lo, hi)
 	}
 	return uint16(lo), uint16(hi), nil
+}
+
+// FormatNicFlags 将内核 nic_state_val.flags 格式化为可读通配开关列表，空值返回 "-"。
+func FormatNicFlags(flags uint8) string {
+	var parts []string
+	if flags&bpf.NicFlagAnyV4Black != 0 {
+		parts = append(parts, "v4-black")
+	}
+	if flags&bpf.NicFlagAnyV4White != 0 {
+		parts = append(parts, "v4-white")
+	}
+	if flags&bpf.NicFlagAnyV6Black != 0 {
+		parts = append(parts, "v6-black")
+	}
+	if flags&bpf.NicFlagAnyV6White != 0 {
+		parts = append(parts, "v6-white")
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, ",")
 }

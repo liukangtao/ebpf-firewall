@@ -59,7 +59,8 @@ type firewallConntrackVal struct {
 type firewallNicStateVal struct {
 	_           structs.HostLayout
 	Mode        uint8
-	Pad         [3]uint8
+	Flags       uint8
+	Pad         [2]uint8
 	MaskBitmap  uint32
 	Mask6Bitmap [4]uint32
 }

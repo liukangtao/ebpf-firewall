@@ -717,3 +717,89 @@ func TestICMPTypeCodeValidationAndExpand(t *testing.T) {
 		t.Fatal("HasICMPTypeCode mismatch")
 	}
 }
+
+func TestAnyProtocolValidationRoundTripAndExpand(t *testing.T) {
+	// 1. IPv4 / IPv6 any_protocol 合法往返与预编译展开（端口键固定 0/0）。
+	ip6 := [16]byte{0x20, 0x01, 0x0d, 0xb8}
+	for _, r := range []Rule{
+		{
+			RuleID: 1, Ifindex: 2, ListType: ListBlacklist, Direction: DirIngress,
+			Family: FamilyIPv4, PeerIP: 0x0A000000, PrefixLen: 24, AnyProtocol: true,
+		},
+		{
+			RuleID: 2, Ifindex: 2, ListType: ListWhitelist, Direction: DirEgress,
+			Family: FamilyIPv6, PeerIPv6: ip6, PrefixLen: 48, AnyProtocol: true,
+		},
+		{
+			RuleID: 3, Ifindex: 2, ListType: ListBlacklist, Direction: DirIngress,
+			Family: FamilyIPv6, PrefixLen: 0, AnyProtocol: true,
+		},
+	} {
+		norm, err := r.NormalizeAndValidate()
+		if err != nil {
+			t.Fatalf("rule %d NormalizeAndValidate failed: %v", r.RuleID, err)
+		}
+		pb := norm.ToProto()
+		if !pb.AnyProtocol || pb.Protocol != 0 {
+			t.Fatalf("rule %d ToProto mismatch: %+v", r.RuleID, pb)
+		}
+		got, err := RuleFromProto(pb, 2)
+		if err != nil || got != norm {
+			t.Fatalf("rule %d round-trip mismatch: got=(%+v, %v) want=%+v", r.RuleID, got, err, norm)
+		}
+		keys, err := ExpandRule(norm)
+		if err != nil {
+			t.Fatalf("rule %d ExpandRule failed: %v", r.RuleID, err)
+		}
+		wantLen := 1
+		if norm.PrefixLen == 0 {
+			wantLen = 2
+		}
+		if len(keys) != wantLen {
+			t.Fatalf("rule %d expanded len=%d, want %d", r.RuleID, len(keys), wantLen)
+		}
+		for _, k := range keys {
+			if !k.AnyProtocol || k.Protocol != 0 || k.Port.Port != 0 || k.Port.MaskLen != 0 {
+				t.Fatalf("rule %d unexpected compiled key: %+v", r.RuleID, k)
+			}
+		}
+	}
+
+	// 2. 非法组合均应拒收，且 any_protocol=false + protocol=0 仍必须拒收。
+	badProto := uint32(ProtoTCP)
+	badICMP := uint32(135)
+	for name, pr := range map[string]*firewallv1.Rule{
+		"any_false_zero_proto": {
+			RuleId: 1, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			Protocol: 0, AnyProtocol: false,
+		},
+		"any_with_nonzero_proto": {
+			RuleId: 2, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			Protocol: badProto, AnyProtocol: true,
+		},
+		"any_with_dst_port": {
+			RuleId: 3, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			AnyProtocol: true, DstPortStart: 80, DstPortEnd: 80,
+		},
+		"any_with_icmp_type": {
+			RuleId: 4, Ifindex: 2, ListType: firewallv1.ListType_LIST_TYPE_BLACKLIST,
+			Direction: firewallv1.Direction_DIRECTION_INGRESS, PeerIp: 0x0A000001, Prefixlen: 32,
+			AnyProtocol: true, IcmpType: &badICMP,
+		},
+	} {
+		if _, err := RuleFromProto(pr, 2); err == nil {
+			t.Fatalf("%s: expected validation error", name)
+		}
+	}
+
+	// 3. FormatNicFlags 格式化校验。
+	if got := FormatNicFlags(0); got != "-" {
+		t.Fatalf("FormatNicFlags(0) = %q, want '-'", got)
+	}
+	if got := FormatNicFlags(bpf.NicFlagAnyV4Black | bpf.NicFlagAnyV6White); got != "v4-black,v6-white" {
+		t.Fatalf("FormatNicFlags combo = %q, want 'v4-black,v6-white'", got)
+	}
+}

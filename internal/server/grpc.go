@@ -351,6 +351,7 @@ func (s *FirewallServer) DebugListKernelRules(
 			Mode:           st.Mode.ToProto(),
 			MaskBitmap:     st.MaskBitmap,
 			Ipv6MaskBitmap: []uint32{st.Mask6Bitmap[0], st.Mask6Bitmap[1], st.Mask6Bitmap[2], st.Mask6Bitmap[3]},
+			Flags:          uint32(st.Flags),
 		})
 	}
 
@@ -380,6 +381,7 @@ func (s *FirewallServer) DebugListKernelRules(
 				ListType:    e.ListType.ToProto(),
 				Direction:   e.Direction.ToProto(),
 				Protocol:    e.Protocol.ToProto(),
+				AnyProtocol: e.AnyProtocol,
 				AddrId:      e.AddrID,
 				Family:      fam.ToProto(),
 				IpMasklen:   e.IPMasklen,

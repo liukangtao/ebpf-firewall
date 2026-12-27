@@ -371,38 +371,49 @@ func (a *app) newRuleSetCmd() *cobra.Command {
 			if err != nil {
 				return syntaxErrorf("%v", err)
 			}
-			proto, err := model.ParseProtocol(protoStr)
-			if err != nil {
-				return syntaxErrorf("%v", err)
-			}
-
-			var portStart, portEnd uint16
+			var proto model.Protocol
+			anyProtocol := strings.EqualFold(strings.TrimSpace(protoStr), "any")
 			hasICMPType := cmd.Flags().Changed("icmp-type")
 			hasICMPCode := cmd.Flags().Changed("icmp-code")
-			if hasICMPType || hasICMPCode {
-				if !proto.HasICMPTypeCode() {
-					return syntaxErrorf("--icmp-type/--icmp-code only allowed for icmp(1) or icmpv6(58)")
-				}
+			var portStart, portEnd uint16
+
+			if anyProtocol {
 				if cmd.Flags().Changed("dport") {
-					return syntaxErrorf("--icmp-type/--icmp-code cannot be used together with --dport")
+					return syntaxErrorf("--proto any cannot be used together with --dport")
 				}
-				if hasICMPCode && !hasICMPType {
-					return syntaxErrorf("--icmp-code requires --icmp-type")
+				if hasICMPType || hasICMPCode {
+					return syntaxErrorf("--proto any cannot be used together with --icmp-type/--icmp-code")
 				}
-				if hasICMPType && (icmpType < 0 || icmpType > 255) {
-					return syntaxErrorf("invalid --icmp-type %d: must be in [0, 255]", icmpType)
-				}
-				if hasICMPCode && (icmpCode < 0 || icmpCode > 255) {
-					return syntaxErrorf("invalid --icmp-code %d: must be in [0, 255]", icmpCode)
-				}
-			}
-			if proto.HasPorts() {
-				if strings.TrimSpace(dportStr) == "" {
-					return syntaxErrorf("--dport is required for port-based protocols (e.g. tcp/udp/sctp/dccp/udplite; supports 80, 1000-2000, any)")
-				}
-				portStart, portEnd, err = model.ParsePortRange(dportStr)
+			} else {
+				proto, err = model.ParseProtocol(protoStr)
 				if err != nil {
 					return syntaxErrorf("%v", err)
+				}
+				if hasICMPType || hasICMPCode {
+					if !proto.HasICMPTypeCode() {
+						return syntaxErrorf("--icmp-type/--icmp-code only allowed for icmp(1) or icmpv6(58)")
+					}
+					if cmd.Flags().Changed("dport") {
+						return syntaxErrorf("--icmp-type/--icmp-code cannot be used together with --dport")
+					}
+					if hasICMPCode && !hasICMPType {
+						return syntaxErrorf("--icmp-code requires --icmp-type")
+					}
+					if hasICMPType && (icmpType < 0 || icmpType > 255) {
+						return syntaxErrorf("invalid --icmp-type %d: must be in [0, 255]", icmpType)
+					}
+					if hasICMPCode && (icmpCode < 0 || icmpCode > 255) {
+						return syntaxErrorf("invalid --icmp-code %d: must be in [0, 255]", icmpCode)
+					}
+				}
+				if proto.HasPorts() {
+					if strings.TrimSpace(dportStr) == "" {
+						return syntaxErrorf("--dport is required for port-based protocols (e.g. tcp/udp/sctp/dccp/udplite; supports 80, 1000-2000, any)")
+					}
+					portStart, portEnd, err = model.ParsePortRange(dportStr)
+					if err != nil {
+						return syntaxErrorf("%v", err)
+					}
 				}
 			}
 
@@ -416,6 +427,7 @@ func (a *app) newRuleSetCmd() *cobra.Command {
 				PeerIPv6:     ip6,
 				PrefixLen:    plen,
 				Protocol:     proto,
+				AnyProtocol:  anyProtocol,
 				DstPortStart: portStart,
 				DstPortEnd:   portEnd,
 				HasICMPType:  hasICMPType,
@@ -456,7 +468,7 @@ func (a *app) newRuleSetCmd() *cobra.Command {
 	cmd.Flags().StringVar(&listStr, "list", "", "名单类型: black/white")
 	cmd.Flags().StringVar(&dirStr, "dir", "", "方向: ingress/egress")
 	cmd.Flags().StringVar(&cidrStr, "cidr", "", "对端 IPv4/IPv6 或 CIDR（如 10.0.0.0/24、2001:db8::/32、::/0）")
-	cmd.Flags().StringVar(&protoStr, "proto", "", "协议: 已知协议名（tcp/udp/icmp/icmpv6/sctp/dccp/udplite/gre/esp/ah/igmp/egp/ospf/vrrp/ipip）或 IANA 协议号（1-255）")
+	cmd.Flags().StringVar(&protoStr, "proto", "", "协议: any、已知协议名（tcp/udp/icmp/icmpv6/sctp/dccp/udplite/gre/esp/ah/igmp/egp/ospf/vrrp/ipip）或 IANA 协议号（1-255）")
 	cmd.Flags().StringVar(&dportStr, "dport", "", "目的端口或区间（如 80、1000-2000、any；无端口协议省略）")
 	cmd.Flags().IntVar(&icmpType, "icmp-type", -1, "可选 ICMP/ICMPv6 Type（0-255，仅 icmp/icmpv6；如 133=RS,134=RA,135=NS,136=NA,137=Redirect,2=PTB）")
 	cmd.Flags().IntVar(&icmpCode, "icmp-code", -1, "可选 ICMP/ICMPv6 Code（0-255，须同时指定 --icmp-type）")
@@ -587,7 +599,7 @@ func (a *app) newRuleListCmd() *cobra.Command {
 							formatProtoList(r.ListType),
 							formatProtoDir(r.Direction),
 							formatProtoCIDR(r.Family, r.PeerIp, r.PeerIpV6, r.Prefixlen),
-							formatProtoProtocol(r.Protocol),
+							formatRuleProtocol(r.AnyProtocol, r.Protocol),
 							formatRuleMatchDisplay(r),
 						)
 						shown++
@@ -741,17 +753,18 @@ func (a *app) newDebugKernelRulesCmd() *cobra.Command {
 
 					if len(resp.NicStates) > 0 {
 						stTW := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-						fmt.Fprintln(stTW, "NIC\tKERNEL_MODE\tMASK_BITMAP\tIPV6_MASKS")
+						fmt.Fprintln(stTW, "NIC\tKERNEL_MODE\tMASK_BITMAP\tIPV6_MASKS\tANY_FLAGS")
 						for _, st := range resp.NicStates {
 							var bm6 [4]uint32
 							for i := 0; i < 4 && i < len(st.Ipv6MaskBitmap); i++ {
 								bm6[i] = st.Ipv6MaskBitmap[i]
 							}
-							fmt.Fprintf(stTW, "%s\t%s\t0x%08x\t%s\n",
+							fmt.Fprintf(stTW, "%s\t%s\t0x%08x\t%s\t%s\n",
 								a.ifaces.ResolveName(st.Ifindex),
 								formatProtoMode(st.Mode),
 								st.MaskBitmap,
 								model.FormatMask6Bitmap(bm6),
+								model.FormatNicFlags(uint8(st.Flags)),
 							)
 						}
 						_ = stTW.Flush()
@@ -773,10 +786,10 @@ func (a *app) newDebugKernelRulesCmd() *cobra.Command {
 							a.ifaces.ResolveName(e.Ifindex),
 							formatProtoList(e.ListType),
 							formatProtoDir(e.Direction),
-							formatProtoProtocol(e.Protocol),
+							formatRuleProtocol(e.AnyProtocol, e.Protocol),
 							formatProtoCIDR(e.Family, e.PeerIp, e.PeerIpV6, e.IpMasklen),
 							e.AddrId,
-							formatKernelMatchPrefix(e.Protocol, e.DstPort, e.PortMasklen),
+							formatKernelMatchPrefix(e.AnyProtocol, e.Protocol, e.DstPort, e.PortMasklen),
 							e.HitCount,
 						)
 						shown++
@@ -1018,8 +1031,15 @@ func formatPortDisplay(p uint32, start, end uint32) string {
 	return fmt.Sprintf("%d-%d", start, end)
 }
 
+func formatRuleProtocol(anyProtocol bool, p uint32) string {
+	if anyProtocol {
+		return "any"
+	}
+	return formatProtoProtocol(p)
+}
+
 func formatRuleMatchDisplay(r *firewallv1.Rule) string {
-	if r == nil {
+	if r == nil || r.AnyProtocol {
 		return "-"
 	}
 	if r.Protocol > 0 && r.Protocol <= 255 && model.Protocol(r.Protocol).HasICMPTypeCode() {
@@ -1034,7 +1054,10 @@ func formatRuleMatchDisplay(r *firewallv1.Rule) string {
 	return formatPortDisplay(r.Protocol, r.DstPortStart, r.DstPortEnd)
 }
 
-func formatKernelMatchPrefix(proto, dstPort, masklen uint32) string {
+func formatKernelMatchPrefix(anyProtocol bool, proto, dstPort, masklen uint32) string {
+	if anyProtocol {
+		return "any/0"
+	}
 	if proto > 0 && proto <= 255 && model.Protocol(proto).HasICMPTypeCode() {
 		icmpType := (dstPort >> 8) & 0xFF
 		icmpCode := dstPort & 0xFF
